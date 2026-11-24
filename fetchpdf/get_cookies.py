@@ -72,6 +72,14 @@ PROBES: Dict[str, str] = {
     "aha": "10.1161/circulationaha.121.058901",
     "ieee": "10.1109/embc.2014.6943774",
     "jama": "10.1001/jamainternmed.2024.0069",
+    # Paywalled research articles, checked against Unpaywall 2026-11-24. OUP's
+    # also stands for the ATS journals, which moved onto Oxford Academic in
+    # 2026 and share its session.
+    "oup": "10.1093/ageing/afad204",
+    "lww": "10.1097/inf.0000000000004015",
+    "bmj": "10.1136/thorax-2022-219716",
+    "ers": "10.1183/13993003.01181-2023",
+    "thieme": "10.1055/s-0042-1747752",
 }
 
 #: The page to sign in on, for a publisher whose article URL is not derivable
@@ -81,12 +89,19 @@ PROBES: Dict[str, str] = {
 #: PDF link redirects there as well (measured 2026-11-19).
 PROBE_PAGES: Dict[str, str] = {
     "jama": "https://jamanetwork.com/journals/jamainternalmedicine/fullarticle/2816071",
+    # Landing-route publishers: their article URL is not derivable from the DOI.
+    "oup": "https://academic.oup.com/ageing/article/52/11/afad204/7413222",
+    "lww": "https://journals.lww.com/10.1097/INF.0000000000004015",
+    "bmj": "https://thorax.bmj.com/lookup/doi/10.1136/thorax-2022-219716",
+    "ers": "https://publications.ersnet.org/lookup/doi/10.1183/13993003.01181-2023",
 }
 
 PUBLISHER_NAMES = {"wiley": "Wiley", "tandf": "Taylor & Francis", "sage": "SAGE",
                    "springer": "Springer", "hogrefe": "Hogrefe", "informs": "INFORMS",
                    "science": "Science", "aha": "AHA Journals",
-                   "ieee": "IEEE Xplore", "jama": "JAMA Network"}
+                   "ieee": "IEEE Xplore", "jama": "JAMA Network",
+                   "oup": "Oxford Academic (incl. ATS)", "lww": "Lippincott (LWW)",
+                   "bmj": "BMJ", "ers": "ERS Publications", "thieme": "Thieme"}
 
 CONFIG_DIR = inst.CONFIG_DIR
 ACCESS_CONFIG = inst.ACCESS_CONFIG

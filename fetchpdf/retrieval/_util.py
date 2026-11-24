@@ -145,3 +145,16 @@ def titles_match(a: str, b: str, ratio: float = TITLE_MATCH_RATIO) -> bool:
     if left in right or right in left:
         return True
     return difflib.SequenceMatcher(None, left, right).ratio() >= ratio
+
+
+def note_failure(doi, reason) -> None:
+    """Record why a route failed this record, for failed_dois.csv's detail.
+
+    Lives in fetchpdf.fetchpdf beside the batch that reads it; imported late
+    because that module imports this package lazily. Never raises.
+    """
+    try:
+        from ..fetchpdf import _note_failure
+        _note_failure(doi, reason)
+    except Exception:
+        pass

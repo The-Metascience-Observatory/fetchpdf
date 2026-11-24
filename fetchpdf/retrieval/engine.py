@@ -32,6 +32,7 @@ from .provenance import ProvenanceRecord, write_sidecar
 from .ratelimit import shared_host_limiter
 from .resolve import BatchResolver
 from .tiers import ARTIFACT_EXTENSIONS, Tier, TIER_EXTENSIONS, load_ladder
+from ._util import note_failure
 from .validate import validate_t1, validate_t2
 
 
@@ -273,6 +274,8 @@ def retrieve_tiered(
                 )
             if not accepted:
                 ctx.log(f"    ✗ {spec.name}: {validation.reason}")
+                note_failure(ids.doi if ids is not None else None,
+                             f"{spec.name}: {validation.reason}")
                 continue
 
             goal = goalset.goal_for(artifact.tier)
@@ -470,6 +473,7 @@ def _validate_for_tier(artifact: Artifact, ctx, ids=None) -> ValidationResult:
         # no such question, so a document from the paper's own reference list
         # passed as the paper. See retrieval/pdf_identity.
         from .pdf_identity import (
+            NO_REFERENCE,
             article_arxiv_id,
             article_pages,
             article_title,
@@ -491,6 +495,20 @@ def _validate_for_tier(artifact: Artifact, ctx, ids=None) -> ValidationResult:
             # its length against the full text can.
             reference_chars=ctx.scratch.get("structured_text_chars"),
         )
+        # Resolution memoises only Crossref and Unpaywall, and neither knows a
+        # DataCite DOI (Zenodo, OSF, figshare). With no title the check can
+        # only answer "nothing to compare against", which refused every correct
+        # Zenodo PDF this walk downloaded -- while the default chain, which asks
+        # DataCite, kept the same file. Ask the registries in that case only.
+        if verdict.state == NO_REFERENCE and ids is not None and ids.doi:
+            title = _registry_title(ids.doi)
+            if title:
+                verdict = verify_pdf_identity(
+                    artifact.content, ids.doi, title,
+                    pages=article_pages(ids),
+                    arxiv_id=article_arxiv_id(ids),
+                    reference_chars=ctx.scratch.get("structured_text_chars"),
+                )
         if not verdict.ok:
             return ValidationResult.failure(verdict.reason)
         return ValidationResult(
@@ -511,6 +529,20 @@ def _validate_for_tier(artifact: Artifact, ctx, ids=None) -> ValidationResult:
     if not artifact.content:
         return ValidationResult.failure("empty landing page")
     return ValidationResult(ok=True, checks_passed=["non-empty"])
+
+
+def _registry_title(doi: str) -> str:
+    """The DOI's title from Crossref, else DataCite (memoised); "" if unknown.
+
+    Imported late: fetchpdf.fetchpdf imports this package lazily, and its
+    `_title_for` owns the title memo, the rate limiting and the rule that a
+    failed lookup is never cached as "no title".
+    """
+    try:
+        from ..fetchpdf import _title_for
+        return _title_for(doi) or ""
+    except Exception:
+        return ""
 
 
 def _accept(artifact: Artifact, stem: str, ctx, provenance) -> str:

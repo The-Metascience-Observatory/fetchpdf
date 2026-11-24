@@ -431,6 +431,30 @@ class TestElsevierFirstPagePreviewIsRejected:
         assert out is None
         assert not save.exists()
 
+    def test_preview_leaves_a_reason_and_the_run_hint(self, monkeypatch, tmp_path, capsys):
+        """failed_dois.csv says why, and the run ends naming the fix once."""
+        class R:
+            status_code = 200
+            content = b"%PDF-1.4 one lonely page"
+            headers = {"X-ELS-Status": self.WARNING}
+
+        monkeypatch.setattr(fpd.requests, "get", lambda *a, **kw: R())
+        monkeypatch.setattr(fpd, "ELSEVIER_NOT_ENTITLED", set())
+        monkeypatch.setattr(fpd, "_FAILURE_NOTES", {})
+        monkeypatch.delenv("ELSEVIER_INSTTOKEN", raising=False)
+        from fetchpdf import _env
+        monkeypatch.setattr(_env, "ELSEVIER_INSTTOKEN", None, raising=False)
+        fpd._try_elsevier_pdf_by_pii("S1", str(tmp_path / "a.pdf"), "k", doi="10.1016/J.X.1")
+        fpd._try_elsevier_pdf_by_pii("S2", str(tmp_path / "b.pdf"), "k", doi="10.1016/j.x.2")
+
+        assert fpd.failure_detail("10.1016/j.x.1") == fpd.ELSEVIER_NOT_ENTITLED_NOTE
+        assert fpd.failure_detail("10.1016/j.x.1") == ""          # consumed
+        fpd._print_elsevier_report()
+        out = capsys.readouterr().out
+        assert "2 record(s)" in out and "ELSEVIER_INSTTOKEN" in out
+        fpd._print_elsevier_report()                              # once per run
+        assert capsys.readouterr().out == ""
+
     def test_full_pdf_without_warning_is_still_accepted(self, monkeypatch, tmp_path):
         out, save = self._run(monkeypatch, tmp_path, {"X-ELS-Status": "OK"})
         assert out == str(save)
@@ -1583,3 +1607,16 @@ class TestCommaSeparatedCli:
     def test_non_identifiers_among_many_words_rejected(self, tmp_path, monkeypatch):
         with pytest.raises(SystemExit):
             self._run(["10.1/a", "10.2/b", "notadoi", "-o", str(tmp_path)], monkeypatch)
+
+
+def test_failure_notes_are_bounded_deduplicated_and_merged(monkeypatch):
+    monkeypatch.setattr(fpd, "_FAILURE_NOTES", {})
+    fpd._note_failure("10.1/A", "institutional: expired   session")
+    fpd._note_failure("10.1/a", "institutional: expired session")
+    fpd._note_failure("", "ignored")
+    fpd._note_failure("https://doi.org/10.1/a", "PDF refused: a different article")
+    for i in range(10):
+        fpd._note_failure("10.1/b", f"reason {i}")
+    assert fpd.failure_detail("10.1/a", "https://doi.org/10.1/a") == (
+        "institutional: expired session; PDF refused: a different article")
+    assert fpd.failure_detail("10.1/b").count(";") == fpd._FAILURE_NOTES_MAX - 1

@@ -2084,3 +2084,54 @@ def test_a_plain_install_has_no_extensions():
     from fetchpdf.retrieval import tiers
 
     assert "pack_xml" not in tiers.load_ladder().sources
+
+
+# --------------------------------------------------------------------------
+# DataCite records in the tier walk
+# --------------------------------------------------------------------------
+
+
+_ZENODO_TITLE = "Longitudinal Study of Post-Infectious Syndromes in Adults"
+
+
+def _zenodo_pdf():
+    """A Zenodo-style PDF: it prints its title, never its DOI."""
+    return Artifact(content=text_pdf([_ZENODO_TITLE] + ["Body text of the study."] * 250),
+                    tier=Tier.T5_PDF, source="legacy_pdf_chain",
+                    url="https://zenodo.org/x.pdf", http_status=200)
+
+
+def test_t5_asks_datacite_when_resolution_has_no_title(monkeypatch):
+    """Crossref and Unpaywall know no DataCite DOI, so resolution memoised no
+    title, and the identity check refused the right Zenodo PDF as unverifiable
+    -- the default chain, which asks DataCite, kept the same file."""
+    from fetchpdf import fetchpdf as fpd
+    from fetchpdf.retrieval.engine import _validate_for_tier
+
+    asked = []
+    monkeypatch.setattr(fpd, "_title_for",
+                        lambda doi, verbose=False: asked.append(doi) or _ZENODO_TITLE)
+    ids = IdentifierSet(doi="10.5281/zenodo.21990498")
+
+    result = _validate_for_tier(_zenodo_pdf(), _ctx(FakeHttp()), ids)
+
+    assert result.ok, result
+    assert asked == ["10.5281/zenodo.21990498"]
+
+
+def test_t5_registry_lookup_is_only_for_the_untitled_case(monkeypatch):
+    """A record whose title resolution already holds never costs a lookup, and
+    a registry that knows no title leaves the refusal as it was."""
+    from fetchpdf import fetchpdf as fpd
+    from fetchpdf.retrieval.engine import _validate_for_tier
+
+    asked = []
+    monkeypatch.setattr(fpd, "_title_for", lambda doi, verbose=False: asked.append(doi) or "")
+    titled = IdentifierSet(doi="10.5281/zenodo.1")
+    titled.memo["crossref"] = {"title": [_ZENODO_TITLE]}
+    assert _validate_for_tier(_zenodo_pdf(), _ctx(FakeHttp()), titled).ok
+    assert asked == []
+
+    untitled = IdentifierSet(doi="10.5281/zenodo.2")
+    assert not _validate_for_tier(_zenodo_pdf(), _ctx(FakeHttp()), untitled).ok
+    assert asked == ["10.5281/zenodo.2"]

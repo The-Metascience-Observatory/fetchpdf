@@ -619,6 +619,44 @@ def _note_unverified(doi: str, url: str = "") -> None:
         _UNVERIFIED_KEPT.setdefault((doi or "").strip().lower(), url)
 
 
+#: Why each record's routes came up empty, keyed by lower-case DOI, for the
+#: detail column of failed_dois.csv. "all_sources_failed" with nothing else
+#: said which fix to reach for: a session to refresh, a token to ask a library
+#: for, or a paper that has no full text anywhere. Notes are best effort --
+#: only the routes that know WHY they failed leave one.
+_FAILURE_NOTES = {}
+_FAILURE_LOCK = threading.Lock()
+_FAILURE_NOTES_MAX = 5
+
+#: Elsevier DOIs the API refused for want of entitlement this run, for the
+#: end-of-run hint (one cause, one fix, however many records it hit).
+ELSEVIER_NOT_ENTITLED = set()
+ELSEVIER_NOT_ENTITLED_NOTE = ("Elsevier API: not entitled from this network "
+                              "(first page only); needs ELSEVIER_INSTTOKEN")
+
+
+def _note_failure(doi: str, reason: str) -> None:
+    key = (doi or "").strip().lower()
+    reason = " ".join(str(reason or "").split())[:160]
+    if not key or not reason:
+        return
+    with _FAILURE_LOCK:
+        notes = _FAILURE_NOTES.setdefault(key, [])
+        if reason not in notes and len(notes) < _FAILURE_NOTES_MAX:
+            notes.append(reason)
+
+
+def failure_detail(*dois) -> str:
+    """The notes left for a record (under any of its spellings), consumed."""
+    out = []
+    with _FAILURE_LOCK:
+        for doi in dois:
+            for note in _FAILURE_NOTES.pop((doi or "").strip().lower(), []):
+                if note not in out:
+                    out.append(note)
+    return "; ".join(out[:_FAILURE_NOTES_MAX])
+
+
 def unverified_records() -> dict:
     """DOI -> source URL for every PDF kept without verification this run."""
     with _UNVERIFIED_LOCK:
@@ -676,6 +714,7 @@ def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=Fals
         # served as application/pdf -- not a document to keep.
         if b"%PDF" not in head:
             _note_rejected(doi, url)
+            _note_failure(doi, "a login wall or interstitial was served as the PDF")
             _print_yellow_warning(
                 f"⚠️  Discarded a non-PDF saved as PDF for {doi}"
                 + (f"\n     source: {url[:110]}" if url else "")
@@ -694,6 +733,7 @@ def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=Fals
     _note_identity(save_path, verdict.state, verdict.reason)
     if verdict.ok:
         return True
+    _note_failure(doi, f"PDF refused: {verdict.reason}")
 
     # Deleting requires POSITIVE evidence that this is the wrong document, and
     # evidence we can actually trust. Two rules, and the asymmetry between them
@@ -3216,7 +3256,8 @@ def _safe_page_content(page, timeout_ms: int = 5000) -> str:
             return ""
 
 
-def _try_elsevier_pdf_by_pii(pii: str, save_path: str, api_key: str, verbose=False):
+def _try_elsevier_pdf_by_pii(pii: str, save_path: str, api_key: str, verbose=False,
+                             doi=None):
     """Elsevier full-text PDF by PII. Returns the saved path, or None.
 
     Same endpoint as the XML fallback below, asked with a different Accept.
@@ -3245,6 +3286,7 @@ def _try_elsevier_pdf_by_pii(pii: str, save_path: str, api_key: str, verbose=Fal
     if not content or not content.startswith(b"%PDF"):
         if verbose:
             print(f"  Elsevier PDF: 200 but not a PDF for {pii} (not entitled)")
+        _note_failure(doi, "Elsevier API: not entitled to the PDF")
         return None
     # Entitlement can also be PARTIAL: a key without PDF rights gets a genuine
     # typeset first page -- 200, %PDF magic, plausible size -- and only the
@@ -3253,6 +3295,10 @@ def _try_elsevier_pdf_by_pii(pii: str, save_path: str, api_key: str, verbose=Fal
     if elsevier_first_page_only(getattr(r, "headers", None)):
         print(f"  Elsevier PDF: first-page preview only for {pii} "
               f"(key not entitled to this record's PDF); discarding")
+        if doi:
+            with _FAILURE_LOCK:
+                ELSEVIER_NOT_ENTITLED.add(doi.strip().lower())
+        _note_failure(doi, ELSEVIER_NOT_ENTITLED_NOTE)
         return None
 
     try:
@@ -3325,7 +3371,7 @@ def try_elsevier_pdf_first(doi: str, save_path: str, verbose=False, allow_xml=Tr
 
     if asked_out is not None:
         asked_out.append(True)
-    pdf_path = _try_elsevier_pdf_by_pii(pii, save_path, api_key, verbose=verbose)
+    pdf_path = _try_elsevier_pdf_by_pii(pii, save_path, api_key, verbose=verbose, doi=doi)
     if not pdf_path:
         return None
     if not allow_xml:
@@ -3409,7 +3455,7 @@ def try_elsevier_fulltext_api_fallback(doi: str, save_path: str, crossref_messag
             return None         # nothing left to ask: no XML wanted, PDF already refused
         if verbose:
             print("  Elsevier: XML suppressed (--no-xml-fallback), trying PDF")
-        return _try_elsevier_pdf_by_pii(pii, save_path, api_key, verbose=verbose)
+        return _try_elsevier_pdf_by_pii(pii, save_path, api_key, verbose=verbose, doi=doi)
 
     # Key in the header, as the PDF variant sends it: in the URL it would
     # surface in any exception text printed below.
@@ -3454,7 +3500,7 @@ def try_elsevier_fulltext_api_fallback(doi: str, save_path: str, crossref_messag
             # the case that used to end the record as "Nothing worked".
             if not try_pdf:
                 return None     # the PDF-first step already asked, and was refused
-            return _try_elsevier_pdf_by_pii(pii, save_path, api_key, verbose=verbose)
+            return _try_elsevier_pdf_by_pii(pii, save_path, api_key, verbose=verbose, doi=doi)
 
         xml_path = _xml_path_for_pdf_path(save_path)
         with open(xml_path, "w", encoding="utf-8") as f:
@@ -3470,7 +3516,7 @@ def try_elsevier_fulltext_api_fallback(doi: str, save_path: str, crossref_messag
         # away. (Without this, any error here fell into the outer handler and
         # the whole call returned None, discarding the saved XML.)
         try:
-            companion = (_try_elsevier_pdf_by_pii(pii, save_path, api_key, verbose=verbose)
+            companion = (_try_elsevier_pdf_by_pii(pii, save_path, api_key, verbose=verbose, doi=doi)
                          if try_pdf else None)
         except Exception as e:
             companion = None
@@ -4417,6 +4463,7 @@ def _try_institutional(save_path, resolved, cookies_file=None, verbose=False,
         return None
     cookies_file = cookies_file or _institutional.active_cookies_file()
     if not cookies_file:
+        _note_failure(resolved, "institutional access is off (fetchpdf fetchcookies)")
         return None
 
     def accept(path, url):
@@ -4443,6 +4490,7 @@ def _try_institutional(save_path, resolved, cookies_file=None, verbose=False,
     # from here.
     for reason in reasons:
         print(f"  Institutional access: {reason}")
+        _note_failure(resolved, f"institutional: {reason}")
     return None
 
 
@@ -6850,6 +6898,7 @@ def _batch_fetch_pdfs_inner(dois, output_dir, email=None, verbose=False, delay=0
 
         print(f"📥 Downloading {display_id}...")
         _forget_identity(save_path)
+        failure_detail(canonical_doi, raw_identifier, display_id)   # drop stale notes
         result = fetch_pdf(
             canonical_doi or raw_identifier, save_path, email, verbose, delay,
             allow_xml_fallback=allow_xml_fallback,
@@ -6954,7 +7003,7 @@ def _batch_fetch_pdfs_inner(dois, output_dir, email=None, verbose=False, delay=0
                 _append_failed_to_csv(
                     output_dir, display_id,
                     category="all_sources_failed",
-                    detail="",
+                    detail=failure_detail(canonical_doi, raw_identifier, display_id),
                     lock=_missing_report_lock,
                 )
             except Exception as _e:
@@ -7449,6 +7498,7 @@ def _batch_fetch_pdfs_inner(dois, output_dir, email=None, verbose=False, delay=0
     if track_source:
         _print_source_timing()
     _print_institutional_report()
+    _print_elsevier_report()
 
     return results
 
@@ -7464,6 +7514,32 @@ def _print_institutional_report():
         print("\n🔐 Institutional access:")
         for line in lines:
             print(f"    {line}")
+
+
+def _print_elsevier_report():
+    """One line for every Elsevier record refused for want of entitlement.
+
+    The API grants a key's PDFs by institutional token or by the caller's
+    network address, and answers anything else with a genuine first page.
+    A VPN is not proof of the second: one library's VPN pool tested on
+    2026-11-24 egressed from the university's own AS and was still refused
+    on every title. So the fix to name is the token.
+    """
+    from . import _env
+    with _FAILURE_LOCK:
+        refused = len(ELSEVIER_NOT_ENTITLED)
+        ELSEVIER_NOT_ENTITLED.clear()
+    if not refused:
+        return
+    print(f"\n🔒 Elsevier: {refused} record(s) answered with a first-page preview only "
+          f"(not entitled from this network).")
+    if getattr(_env, "ELSEVIER_INSTTOKEN", None) or os.getenv("ELSEVIER_INSTTOKEN"):
+        print("    ELSEVIER_INSTTOKEN is set, so the token does not cover these titles.")
+    else:
+        print("    Ask your library for an Elsevier institutional token (insttoken) for\n"
+              "    text and data mining, and set ELSEVIER_INSTTOKEN in .env.local beside\n"
+              "    ELSEVIER_TDM_API_KEY. A campus network also entitles the key; a VPN\n"
+              "    may not, as many route publisher access through a proxy instead.")
 
 
 def _playwright_installed() -> bool:

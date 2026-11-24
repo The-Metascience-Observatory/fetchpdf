@@ -46,6 +46,19 @@ _ENTITLEMENT_SIGNATURES = (
 )
 
 
+def _note_not_entitled(doi) -> None:
+    """Leave the run-level Elsevier hint and the record's failure note."""
+    try:
+        from ...fetchpdf import (ELSEVIER_NOT_ENTITLED, ELSEVIER_NOT_ENTITLED_NOTE,
+                                 _FAILURE_LOCK, _note_failure)
+        if doi:
+            with _FAILURE_LOCK:
+                ELSEVIER_NOT_ENTITLED.add(doi.strip().lower())
+        _note_failure(doi, ELSEVIER_NOT_ENTITLED_NOTE)
+    except Exception:
+        pass
+
+
 def fetch_elsevier_tdm(ids, ctx) -> Optional[Artifact]:
     """Elsevier full-text XML by PII."""
     if not ids.elsevier_pii:
@@ -128,6 +141,7 @@ def fetch_elsevier_pdf(ids, ctx) -> Optional[Artifact]:
     # response headers still exist -- an Artifact does not carry them.
     if elsevier_first_page_only(response.headers):
         ctx.log("    Elsevier PDF: first-page preview only (not entitled to full PDF)")
+        _note_not_entitled(ids.doi)
         return None
 
     return Artifact(

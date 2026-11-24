@@ -485,3 +485,21 @@ def test_firefox_cookies_still_in_the_wal_are_read(tmp_path, monkeypatch):
         assert get_cookies._firefox_jar(fake) == ["fresh"]
     finally:
         live.close()
+
+
+def test_thiemes_script_challenge_is_a_challenge():
+    """Thieme answers 200 with a "Please wait" page; the browser clears it."""
+    class R:
+        def __init__(self, status, headers):
+            self.status_code, self.headers = status, headers
+    assert inst._is_challenge(R(200, {"set-cookie": "TC_CHALLENGE_TOKEN=1.2; Path=/"}))
+    assert not inst._is_challenge(R(200, {"set-cookie": "JSESSIONID=x"}))
+    assert "please wait" in inst._CHALLENGE_TITLES
+
+
+def test_ats_goes_to_oxford_academic_and_thieme_is_covered():
+    """atsjournals.org 301s every article to a journal list since the 2026 move."""
+    assert not any("atsjournals" in u for u in inst.publisher_pdf_urls("10.1164/rccm.1"))
+    assert inst.publisher_sites("10.1164/rccm.1")[0] == "oup.com"
+    assert inst.covers("10.1055/s-0042-1747752")
+    assert inst.publisher_sites("10.1055/s-0042-1747752") == ["thieme-connect.de"]

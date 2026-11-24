@@ -381,7 +381,9 @@ PUBLISHER_PDF_TEMPLATES = {
     "10.1161": ["https://www.ahajournals.org/doi/pdf/{doi}"],
     "10.1152": ["https://journals.physiology.org/doi/pdf/{doi}"],
     "10.1128": ["https://journals.asm.org/doi/pdf/{doi}"],
-    "10.1164": ["https://www.atsjournals.org/doi/pdf/{doi}"],
+    # Thieme: the path is derivable, but every request first meets Thieme's
+    # own script challenge, so it is the browser fallback that fetches it.
+    "10.1055": ["https://www.thieme-connect.de/products/ejournals/pdf/{doi}.pdf"],
     "10.1021": ["https://pubs.acs.org/doi/pdf/{doi}"],
     # FASEB J is on Wiley; pdfdirect redirects to faseb.onlinelibrary.wiley.com.
     "10.1096": ["https://onlinelibrary.wiley.com/doi/pdfdirect/{doi}?download=true",
@@ -408,7 +410,7 @@ PUBLISHER_ARTICLE_TEMPLATES = {
     "10.1161": "https://www.ahajournals.org/doi/{doi}",
     "10.1152": "https://journals.physiology.org/doi/{doi}",
     "10.1128": "https://journals.asm.org/doi/{doi}",
-    "10.1164": "https://www.atsjournals.org/doi/{doi}",
+    "10.1055": "https://www.thieme-connect.de/products/ejournals/abstract/{doi}",
     "10.1021": "https://pubs.acs.org/doi/{doi}",
     "10.1096": "https://onlinelibrary.wiley.com/doi/{doi}",
 }
@@ -429,10 +431,14 @@ PUBLISHER_LANDING_SITES = {
     "10.1001": ["jamanetwork.com"],
     "10.1182": ["ashpublications.org"],
     "10.1242": ["biologists.com"],
-    "10.1183": ["ersjournals.com", "ersnet.org"],
+    "10.1183": ["ersnet.org", "ersjournals.com"],   # publications.ersnet.org now
     "10.1136": ["bmj.com"],
     "10.1530": ["bioscientifica.com"],
     "10.1097": ["lww.com"],
+    # ATS journals moved to Oxford Academic in 2026: every atsjournals.org
+    # article and PDF URL now 301s to academic.oup.com/atsjournals, a journal
+    # list, so the old Atypon templates fetched nothing (measured 2026-11-24).
+    "10.1164": ["oup.com", "atsjournals.org"],
 }
 
 #: DOI prefix -> (pattern, replacement) turning the landing URL into the PDF
@@ -655,9 +661,19 @@ _ELSEVIER_REDIRECT_RE = re.compile(r'name=["\']redirectURL["\'][^>]*value=["\'](
 
 
 def _is_challenge(response) -> bool:
-    """A Cloudflare challenge, or AWS WAF's (IEEE: 202 + x-amzn-waf-action)."""
+    """A bot challenge a real browser can clear.
+
+    Cloudflare's (403/429/503), AWS WAF's (IEEE: 202 + x-amzn-waf-action), and
+    Thieme's own: 200 with a "Please wait" page that sets TC_CHALLENGE_TOKEN
+    and runs a script before serving anything -- PDFs of open-access articles
+    included (measured 2026-11-24). Read from the header, not the body, so a
+    streamed response is left unread.
+    """
     if response.status_code == 202:
         return bool(response.headers.get("x-amzn-waf-action"))
+    if response.status_code == 200:
+        headers = getattr(response, "headers", None) or {}
+        return "TC_CHALLENGE_TOKEN" in (headers.get("set-cookie") or "")
     return (response.status_code in (403, 429, 503)
             and "cloudflare" in (response.headers.get("server") or "").lower())
 
@@ -779,7 +795,10 @@ def fetch_with_cookies(doi, save_path, cookies, verbose=False,
 # browser's own TLS fingerprint and cookies. Headed, on a private Xvfb display
 # when one is available so batch workers do not open windows on the user's
 # screen; the display is started once per process and shared.
-_CHALLENGE_TITLES = ("just a moment", "attention required", "verify you are human")
+#: "please wait" is Thieme's own challenge page (thieme-connect.de), which clears
+#: itself by script in about a second.
+_CHALLENGE_TITLES = ("just a moment", "attention required", "verify you are human",
+                     "please wait")
 _xvfb_lock = threading.Lock()
 _xvfb_display: Optional[str] = None
 _xvfb_proc = None
