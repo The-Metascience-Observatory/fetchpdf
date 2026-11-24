@@ -65,7 +65,10 @@ PROBES: Dict[str, str] = {
     "wiley": "10.1111/desc.13561",
     "tandf": "10.1080/10410236.2024.2434955",
     "sage": "10.1177/01461672251411348",
-    "springer": "10.1007/s10823-025-09558-5",
+    # J NeuroVirology: a Springer journal Harvard takes. The earlier probe
+    # (J Cross-Cultural Gerontology) is one it does not, so a good session
+    # read as "no access" (measured 2026-11-24).
+    "springer": "10.1007/s13365-025-01261-y",
     "hogrefe": "10.1027/1618-3169/a000636",
     "informs": "10.1287/mnsc.2023.4866",
     "science": "10.1126/science.abn1725",
@@ -79,7 +82,9 @@ PROBES: Dict[str, str] = {
     "lww": "10.1097/inf.0000000000004015",
     "bmj": "10.1136/thorax-2022-219716",
     "ers": "10.1183/13993003.01181-2023",
-    "thieme": "10.1055/s-0042-1747752",
+    # A review article: the earlier probe was a congress abstract, which has
+    # no PDF at all, so it could never pass.
+    "thieme": "10.1055/s-0043-1776004",
 }
 
 #: The page to sign in on, for a publisher whose article URL is not derivable

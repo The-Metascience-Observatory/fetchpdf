@@ -434,7 +434,11 @@ PUBLISHER_LANDING_SITES = {
     "10.1183": ["ersnet.org", "ersjournals.com"],   # publications.ersnet.org now
     "10.1136": ["bmj.com"],
     "10.1530": ["bioscientifica.com"],
-    "10.1097": ["lww.com"],
+    # LWW journals moved onto Ovid in 2026: journals.lww.com article links now
+    # forward (in a browser, past Cloudflare) to www.ovid.com/jnls/<code>/
+    # fulltext/<doi>~<slug>, whose page declares no citation_pdf_url
+    # (LANDING_PDF_REWRITES has its PDF link; measured 2026-11-24).
+    "10.1097": ["lww.com", "ovid.com"],
     # ATS journals moved to Oxford Academic in 2026: every atsjournals.org
     # article and PDF URL now 301s to academic.oup.com/atsjournals, a journal
     # list, so the old Atypon templates fetched nothing (measured 2026-11-24).
@@ -445,7 +449,25 @@ PUBLISHER_LANDING_SITES = {
 #: URL, for a publisher whose page declares no ``citation_pdf_url``.
 LANDING_PDF_REWRITES = {
     "10.18632": (r"/article/(\d+)/.*$", r"/article/\1/pdf/"),   # Oncotarget
+    # LWW, both on journals.lww.com/<journal>/fulltext/<doi>~<slug> and on
+    # www.ovid.com/jnls/<code>/fulltext/<doi>~<slug>: the "Download PDF" link
+    # is the same URL with /pdf/ (the slug is needed; without it Ovid answers
+    # with the HTML article).
+    "10.1097": (r"/fulltext/(?=10\.)", "/pdf/"),
 }
+
+_OVID_JOURNAL_HOME = re.compile(r"^https://www\.ovid\.com/jnls/([^/?#]+)/?(?:[?#].*)?$")
+
+
+def article_retry_url(doi: str, landed: str) -> Optional[str]:
+    """Where to look again when a DOI landed on a journal's home page.
+
+    LWW's forward to Ovid drops the article for some journals: PAIN's DOIs end
+    on www.ovid.com/jnls/pain, while Ovid's own /fulltext/<doi> link finds the
+    article (measured 2026-11-24).
+    """
+    m = _OVID_JOURNAL_HOME.match(landed or "")
+    return f"https://www.ovid.com/jnls/{m.group(1)}/fulltext/{doi}" if m else None
 
 
 def _prefix(doi: str) -> str:
@@ -896,10 +918,32 @@ def _wait_off_linkinghub(page, timeout_s: float = 20.0) -> None:
 
 
 def fetch_pdf_in_page(page, url: str) -> Tuple[Optional[bytes], dict]:
-    """fetch() *url* from inside *page*; returns (pdf bytes or None, info)."""
-    info = page.evaluate(_FETCH_JS, [url, MAX_PDF_BYTES])
+    """fetch() *url* from inside *page*; returns (pdf bytes or None, info).
+
+    Silverchair's PDF links (JAMA) answer with a 302 to a signed URL on
+    watermark*.silverchair.com, which sends no CORS headers, so the page's own
+    fetch() dies with "Failed to fetch" (measured 2026-11-24). The browser
+    context's request client carries the same cookies, follows the redirect
+    without CORS, and Cloudflare lets it through after the page cleared it.
+    """
+    try:
+        info = page.evaluate(_FETCH_JS, [url, MAX_PDF_BYTES])
+    except Exception as exc:      # noqa: BLE001 - playwright Error
+        if "Failed to fetch" not in str(exc):
+            raise
+        return _fetch_pdf_via_context(page, url)
     data = base64.b64decode(info.pop("b64")) if info.get("b64") else None
     return data, info
+
+
+def _fetch_pdf_via_context(page, url: str) -> Tuple[Optional[bytes], dict]:
+    response = page.context.request.get(url, timeout=90000)
+    info = {"status": response.status, "url": response.url, "via": "context"}
+    body = response.body()
+    info["n"] = len(body)
+    if body[:4] != b"%PDF" or len(body) > MAX_PDF_BYTES:
+        return None, info
+    return body, info
 
 
 def fetch_in_browser(doi, save_path, cookies, user_agent=None,
@@ -956,6 +1000,11 @@ def fetch_in_browser(doi, save_path, cookies, user_agent=None,
                 if from_landing:
                     _wait_off_linkinghub(page)
                     pdf = pdf_url_from_landing(page.content(), page.url, doi)
+                    retry = None if pdf else article_retry_url(doi, page.url)
+                    if retry:
+                        page.goto(retry, wait_until="domcontentloaded", timeout=60000)
+                        wait_past_challenge(page)
+                        pdf = pdf_url_from_landing(page.content(), page.url, doi)
                     pdf_urls = [pdf] if pdf else []
                     if verbose and not pdf:
                         print(f"  institutional (browser): no citation_pdf_url at {page.url}")

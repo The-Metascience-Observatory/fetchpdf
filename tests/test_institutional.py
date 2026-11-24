@@ -503,3 +503,77 @@ def test_ats_goes_to_oxford_academic_and_thieme_is_covered():
     assert inst.publisher_sites("10.1164/rccm.1")[0] == "oup.com"
     assert inst.covers("10.1055/s-0042-1747752")
     assert inst.publisher_sites("10.1055/s-0042-1747752") == ["thieme-connect.de"]
+
+
+def test_lww_pdf_link_is_derived_on_lww_and_on_ovid():
+    """Neither host declares citation_pdf_url; "Download PDF" is /fulltext/ -> /pdf/."""
+    doi = "10.1097/gme.0000000000002123"
+    assert (inst.pdf_url_from_landing(
+        "<html></html>",
+        "https://journals.lww.com/menopausejournal/fulltext/10.1097/gme.0000000000002123~post-covid",
+        doi) == "https://journals.lww.com/menopausejournal/pdf/10.1097/gme.0000000000002123~post-covid")
+    assert (inst.pdf_url_from_landing(
+        "<html></html>",
+        "https://www.ovid.com/jnls/pidj/fulltext/10.1097/inf.0000000000004015~long-covid",
+        "10.1097/inf.0000000000004015")
+        == "https://www.ovid.com/jnls/pidj/pdf/10.1097/inf.0000000000004015~long-covid")
+    assert "ovid.com" in inst.publisher_sites(doi)
+    # A journal home page is not an article: no PDF link from it.
+    assert inst.pdf_url_from_landing("<html></html>", "https://www.ovid.com/jnls/pain", doi) is None
+
+
+def test_ovid_journal_home_is_retried_as_the_article():
+    doi = "10.1097/j.pain.0000000000002639"
+    assert (inst.article_retry_url(doi, "https://www.ovid.com/jnls/pain")
+            == "https://www.ovid.com/jnls/pain/fulltext/10.1097/j.pain.0000000000002639")
+    assert inst.article_retry_url(doi, "https://www.ovid.com/jnls/pain/") is not None
+    assert inst.article_retry_url(
+        doi, "https://www.ovid.com/jnls/pain/fulltext/10.1097/j.pain.1~x") is None
+    assert inst.article_retry_url(doi, "https://journals.lww.com/pain") is None
+
+
+class _FakeContextResponse:
+    def __init__(self, body, status=200, url="https://watermark02.silverchair.com/a.pdf"):
+        self._body, self.status, self.url = body, status, url
+
+    def body(self):
+        return self._body
+
+
+class _FakePage:
+    """page.evaluate fails as a cross-origin redirect does; the context request works."""
+
+    def __init__(self, body, error="Page.evaluate: TypeError: Failed to fetch"):
+        self.error, self.requested = error, []
+        page = self
+
+        class _Request:
+            def get(self, url, timeout=None):
+                page.requested.append(url)
+                return _FakeContextResponse(body)
+
+        class _Context:
+            request = _Request()
+
+        self.context = _Context()
+
+    def evaluate(self, *_args):
+        raise RuntimeError(self.error)
+
+
+def test_cross_origin_pdf_redirect_falls_back_to_the_context_request():
+    """JAMA's PDF link 302s to watermark*.silverchair.com, which has no CORS."""
+    page = _FakePage(b"%PDF-1.7 body")
+    data, info = inst.fetch_pdf_in_page(page, "https://jamanetwork.com/x/articlepdf/1/a.pdf")
+    assert data == b"%PDF-1.7 body"
+    assert info["via"] == "context" and page.requested == ["https://jamanetwork.com/x/articlepdf/1/a.pdf"]
+    # Not a PDF -> no data, but the status comes back.
+    data, info = inst.fetch_pdf_in_page(_FakePage(b"<html>paywall"), "https://x/a.pdf")
+    assert data is None and info["status"] == 200
+
+
+def test_other_page_errors_still_raise():
+    """"Execution context destroyed" means the page was settling: the caller retries."""
+    with pytest.raises(RuntimeError):
+        inst.fetch_pdf_in_page(_FakePage(b"%PDF", error="Execution context was destroyed"),
+                               "https://x/a.pdf")
