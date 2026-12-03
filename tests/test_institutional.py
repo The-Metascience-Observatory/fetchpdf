@@ -577,3 +577,83 @@ def test_other_page_errors_still_raise():
     with pytest.raises(RuntimeError):
         inst.fetch_pdf_in_page(_FakePage(b"%PDF", error="Execution context was destroyed"),
                                "https://x/a.pdf")
+
+
+# -- Captcha gates, pacing and refusal reasons (2026-12-03 batch) ---------------
+class _At(_Response):
+    """A response that ended up at *url*."""
+
+    def __init__(self, url, status=200, body=b"<html></html>"):
+        super().__init__(status, body)
+        self.url = url
+        self.text = body.decode("utf-8", "replace")
+
+
+GATE = "https://academic.oup.com/crawlprevention/governor?content=%2fjnci%2farticle"
+
+
+def test_old_style_lww_dois_get_a_pdf_link_on_ovid():
+    """Ovid shows pre-2000s LWW DOIs without their 10.1097/ prefix."""
+    assert inst.pdf_url_from_landing(
+        "<html></html>",
+        "https://www.ovid.com/jnls/ajsp/fulltext/00000478-199701000-00004~histopathological-study",
+        "10.1097/00000478-199701000-00004"
+    ) == "https://www.ovid.com/jnls/ajsp/pdf/00000478-199701000-00004~histopathological-study"
+
+
+def test_ovids_bare_doi_page_is_left_to_the_browser(monkeypatch):
+    monkeypatch.setattr(requests.Session, "get", lambda self, url, **kw: _At(
+        "https://www.ovid.com/10.1097/ALN.0000000000001568"))
+    assert inst._landing_pdf_urls("10.1097/aln.0000000000001568", []) == ([], True)
+
+
+def test_a_captcha_gate_is_named_and_stops_the_site_after_three(monkeypatch, tmp_path):
+    cookies = tmp_path / "cookies.json"
+    cookies.write_text(JSON_LIST, encoding="utf-8")
+    monkeypatch.setenv("FETCHPDF_COOKIE_INTERVAL", "0")
+    calls = []
+
+    def get(self, url, **kw):
+        calls.append(url)
+        return _At(GATE)
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setattr(inst, "fetch_in_browser", lambda *a, **kw: None)
+    for i in range(inst.GATE_STRIKES):
+        path, reasons = inst.fetch(f"10.1093/jnci/x{i}", tmp_path / "a.pdf", cookies)
+        assert path is None and "bot check" in reasons[0]
+    asked = len(calls)
+    path, reasons = inst.fetch("10.1093/jnci/y", tmp_path / "a.pdf", cookies)
+    assert path is None and reasons[0].startswith("not tried") and len(calls) == asked
+    # Another publisher is unaffected.
+    assert not inst.gate_is_up("wiley.com")
+    (line,) = inst.session_report()
+    assert line.startswith("oup.com: 4 of 4") and "captcha" in line
+
+
+def test_a_gated_pdf_link_hands_over_to_the_browser(monkeypatch, tmp_path):
+    """Silverchair gates the PDF link too (ACS): not a paywall, a challenge."""
+    monkeypatch.setattr(requests.Session, "get", lambda self, url, **kw: _At(
+        "https://pubs.acs.org/crawlprevention/governor?content=%2fx.pdf"))
+    assert inst.fetch_with_cookies("10.1021/acs.x", tmp_path / "a.pdf", []) == (None, True)
+
+
+def test_a_web_page_for_a_pdf_is_reported_as_a_paywall(monkeypatch, tmp_path):
+    cookies = tmp_path / "cookies.json"
+    cookies.write_text(JSON_LIST, encoding="utf-8")
+    monkeypatch.setenv("FETCHPDF_COOKIE_INTERVAL", "0")
+    monkeypatch.setattr(requests.Session, "get", lambda self, url, **kw: _At(
+        "https://www.science.org/doi/10.1126/science.1"))
+    _, reasons = inst.fetch("10.1126/science.1", tmp_path / "a.pdf", cookies)
+    assert "article page, not the PDF" in reasons[0]
+    assert not inst.gate_is_up("science.org")
+
+
+def test_attempts_at_one_site_are_spaced(monkeypatch):
+    slept = []
+    monkeypatch.setattr(inst.time, "sleep", slept.append)
+    monkeypatch.setenv("FETCHPDF_COOKIE_INTERVAL", "2")
+    inst._pace("oup.com")
+    inst._pace("oup.com")
+    inst._pace("wiley.com")
+    assert len(slept) == 1 and 1.5 < slept[0] <= 2

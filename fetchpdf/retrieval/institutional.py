@@ -112,6 +112,11 @@ def reset_cookie_source() -> None:
         _live_file, _live_resolved = None, False
     with _stats_lock:
         _site_stats.clear()
+        _refusals.clear()
+        _site_refusals.clear()
+        _gate_strikes.clear()
+    with _pace_lock:
+        _next_slot.clear()
 
 
 def reload_cookie_source() -> None:
@@ -177,6 +182,91 @@ def _note_attempt(doi: str, ok: bool) -> None:
         _site_stats[site] = (tried + 1, won + (1 if ok else 0))
 
 
+# Why the last attempt at a DOI got no PDF, for the reason the caller prints:
+#   "gate"     the site's captcha page ("unusual traffic") stood in the way
+#   "paywall"  the publisher answered the PDF link with a web page
+#   "nolink"   the article page declared no PDF link
+#   "skipped"  not attempted: the site's captcha was already up
+_REFUSAL_TEXT = {
+    "gate": "the publisher's bot check (a captcha: \"unusual traffic\") stopped the "
+            "download; open the site in your browser, pass the check, and retry later",
+    "skipped": "not tried: the publisher's bot check (captcha) is up for this run; "
+               "open the site in your browser, pass the check, and retry later",
+    "paywall": "the publisher answered with the article page, not the PDF "
+               "(not in your library's subscription there, or the sign-in has lapsed)",
+    "nolink": "the publisher's article page offered no PDF link",
+}
+_refusals: dict = {}          # doi -> kind, for the attempt in flight
+_site_refusals: dict = {}     # site -> {kind: count}
+
+#: Consecutive captcha answers from one site before the run stops asking it.
+#: Silverchair's "Validate User" gate (Oxford Academic, ACS, AACR, ...) answers
+#: every later request too, and each one keeps the block alive: on 2026-12-03 a
+#: 10-worker retry put 165 Oxford DOIs through it in a minute and got 3 PDFs.
+GATE_STRIKES = 3
+_gate_strikes: dict = {}      # site -> consecutive captcha answers
+
+#: Seconds between cookie-route attempts at one site, across all workers.
+#: Publishers gate a burst from a signed-in session (above), and licences
+#: forbid systematic downloading; a person reading does not open ten PDFs a
+#: second. FETCHPDF_COOKIE_INTERVAL overrides the default.
+SITE_INTERVAL = {"oup.com": 3.0, "acs.org": 3.0, "aacrjournals.org": 3.0,
+                 "ashpublications.org": 3.0, "jamanetwork.com": 3.0}
+DEFAULT_SITE_INTERVAL = 1.0
+_pace_lock = threading.Lock()
+_next_slot: dict = {}         # site -> monotonic time of the next free slot
+
+
+def _site_of(doi: str) -> str:
+    return (publisher_sites(doi) or [""])[0]
+
+
+def _refuse(doi: str, kind: str) -> None:
+    """Record why *doi* got no PDF; the last word wins except over a captcha."""
+    with _stats_lock:
+        if _refusals.get(doi) != "gate":
+            _refusals[doi] = kind
+
+
+def _pace(site: str) -> None:
+    """Wait for this site's next slot, so workers queue instead of bursting."""
+    try:
+        interval = float(os.environ.get("FETCHPDF_COOKIE_INTERVAL") or
+                         SITE_INTERVAL.get(site, DEFAULT_SITE_INTERVAL))
+    except ValueError:
+        interval = DEFAULT_SITE_INTERVAL
+    if interval <= 0:
+        return
+    with _pace_lock:
+        now = time.monotonic()
+        slot = max(now, _next_slot.get(site, 0.0))
+        _next_slot[site] = slot + interval
+    if slot > now:
+        time.sleep(slot - now)
+
+
+def gate_is_up(site: str) -> bool:
+    """True once *site* has answered GATE_STRIKES attempts in a row with its captcha."""
+    with _stats_lock:
+        return _gate_strikes.get(site, 0) >= GATE_STRIKES
+
+
+def _settle(doi: str, ok: bool) -> Optional[str]:
+    """Close the books on one attempt; returns the refusal kind, if any."""
+    site = _site_of(doi)
+    with _stats_lock:
+        kind = None if ok else _refusals.pop(doi, None)
+        _refusals.pop(doi, None)
+        if kind == "gate":
+            _gate_strikes[site] = _gate_strikes.get(site, 0) + 1
+        elif _gate_strikes.get(site, 0) < GATE_STRIKES:
+            _gate_strikes[site] = 0
+        if kind:
+            counts = _site_refusals.setdefault(site, {})
+            counts[kind] = counts.get(kind, 0) + 1
+    return kind
+
+
 def _probe_still_works(site: str) -> Optional[bool]:
     """Fetch the publisher's known-good test article with the active cookies.
 
@@ -215,8 +305,23 @@ def session_report() -> List[str]:
     """
     with _stats_lock:
         stats = dict(_site_stats)
+        refusals = {site: dict(kinds) for site, kinds in _site_refusals.items()}
     lines = []
     for site, (tried, won) in sorted(stats.items()):
+        kinds = refusals.get(site, {})
+        gated = kinds.get("gate", 0) + kinds.get("skipped", 0)
+        if gated:
+            lines.append(f"{site}: {gated} of {tried} stopped by the site's bot check "
+                         f"(a captcha: \"unusual traffic\"). Open an article there in "
+                         f"your browser, pass the check, then retry these later "
+                         f"with --cookies-only.")
+            continue
+        if won and tried >= 5 and kinds.get("paywall", 0) * 2 > tried:
+            lines.append(f"{site}: {won} of {tried} PDFs; {kinds['paywall']} answered "
+                         f"with the article page instead -- the session works, so "
+                         f"those are most likely not in your library's subscription "
+                         f"there (older volumes often are not).")
+            continue
         if tried < 5 or won:
             continue
         works = _probe_still_works(site)
@@ -379,7 +484,12 @@ PUBLISHER_PDF_TEMPLATES = {
     "10.1126": ["https://www.science.org/doi/pdf/{doi}"],
     "10.1200": ["https://ascopubs.org/doi/pdf/{doi}"],
     "10.1161": ["https://www.ahajournals.org/doi/pdf/{doi}"],
-    "10.1152": ["https://journals.physiology.org/doi/pdf/{doi}"],
+    # APS's bot filter answers about every other in-page fetch() of a PDF with
+    # a 403 challenge, free articles included, and the same request repeated
+    # is served (measured 2026-12-03). The page's own download link and the
+    # bare one are two tries at it.
+    "10.1152": ["https://journals.physiology.org/doi/pdf/{doi}?download=true",
+                "https://journals.physiology.org/doi/pdf/{doi}"],
     "10.1128": ["https://journals.asm.org/doi/pdf/{doi}"],
     # Thieme: the path is derivable, but every request first meets Thieme's
     # own script challenge, so it is the browser fallback that fetches it.
@@ -452,8 +562,10 @@ LANDING_PDF_REWRITES = {
     # LWW, both on journals.lww.com/<journal>/fulltext/<doi>~<slug> and on
     # www.ovid.com/jnls/<code>/fulltext/<doi>~<slug>: the "Download PDF" link
     # is the same URL with /pdf/ (the slug is needed; without it Ovid answers
-    # with the HTML article).
-    "10.1097": (r"/fulltext/(?=10\.)", "/pdf/"),
+    # with the HTML article). Pre-2000s LWW DOIs appear there without their
+    # prefix (/fulltext/00000478-199701000-00004~slug), so the rewrite keys on
+    # the slug, not on "10." (measured 2026-12-03: 0 of 92 for want of this).
+    "10.1097": (r"/fulltext/(?=[^?#]+~)", "/pdf/"),
 }
 
 _OVID_JOURNAL_HOME = re.compile(r"^https://www\.ovid\.com/jnls/([^/?#]+)/?(?:[?#].*)?$")
@@ -739,6 +851,16 @@ def _is_crawl_gate(url: str) -> bool:
     return "/crawlprevention/" in (url or "")
 
 
+def _renders_by_script(url: str) -> bool:
+    """Ovid's bare-DOI page (www.ovid.com/10.1097/...), which a browser must build.
+
+    Current LWW DOIs land there; the article, and the address the PDF link is
+    derived from, arrive by script (measured 2026-12-03).
+    """
+    parts = urlsplit(url or "")
+    return (parts.hostname or "").endswith("ovid.com") and parts.path.startswith("/10.")
+
+
 def _landing_pdf_urls(doi, cookies, verbose=False, timeout=90,
                       user_agent=None) -> Tuple[List[str], bool]:
     """Resolve the DOI with the publisher's cookies; return its declared PDF URL."""
@@ -751,7 +873,10 @@ def _landing_pdf_urls(doi, cookies, verbose=False, timeout=90,
             response = session.get(url, timeout=timeout, allow_redirects=True)
             if verbose:
                 print(f"  institutional: {url} -> HTTP {response.status_code} at {response.url}")
-            if _is_challenge(response) or _is_crawl_gate(response.url):
+            if _is_crawl_gate(response.url):
+                _refuse(doi, "gate")
+                return [], True
+            if _is_challenge(response) or _renders_by_script(response.url):
                 return [], True
             if response.status_code != 200:
                 return [], False
@@ -761,6 +886,8 @@ def _landing_pdf_urls(doi, cookies, verbose=False, timeout=90,
                 url = unquote(forward.group(1))
                 continue
             pdf = pdf_url_from_landing(html, response.url, doi)
+            if not pdf:
+                _refuse(doi, "nolink")
             return ([pdf] if pdf else []), False
     except requests.RequestException as exc:
         if verbose:
@@ -795,8 +922,14 @@ def fetch_with_cookies(doi, save_path, cookies, verbose=False,
                 print(f"  institutional: {url} -> HTTP {response.status_code}")
             if response.status_code == 200 and _save_pdf(response, save_path):
                 return url, False
-            if _is_challenge(response):
+            if _is_crawl_gate(getattr(response, "url", "")):
+                # Silverchair gates the PDF link itself too (ACS, 2026-12-03).
+                _refuse(doi, "gate")
                 challenged = True
+            elif _is_challenge(response):
+                challenged = True
+            elif response.status_code == 200:
+                _refuse(doi, "paywall")
         except requests.RequestException as exc:
             if verbose:
                 print(f"  institutional: {url} -> {type(exc).__name__}")
@@ -917,6 +1050,13 @@ def _wait_off_linkinghub(page, timeout_s: float = 20.0) -> None:
         wait_past_challenge(page)
 
 
+def _wait_for_script_page(page, timeout_s: float = 15.0) -> None:
+    """Wait for Ovid's bare-DOI page to forward to the article's own address."""
+    deadline = time.time() + timeout_s
+    while _renders_by_script(page.url or "") and time.time() < deadline:
+        page.wait_for_timeout(1000)
+
+
 def fetch_pdf_in_page(page, url: str) -> Tuple[Optional[bytes], dict]:
     """fetch() *url* from inside *page*; returns (pdf bytes or None, info).
 
@@ -997,8 +1137,14 @@ def fetch_in_browser(doi, save_path, cookies, user_agent=None,
                     if verbose:
                         print(f"  institutional (browser): challenge did not clear on {article}")
                     return None
+                if _is_crawl_gate(page.url):
+                    _refuse(doi, "gate")
+                    if verbose:
+                        print(f"  institutional (browser): captcha gate at {page.url}")
+                    return None
                 if from_landing:
                     _wait_off_linkinghub(page)
+                    _wait_for_script_page(page)
                     pdf = pdf_url_from_landing(page.content(), page.url, doi)
                     retry = None if pdf else article_retry_url(doi, page.url)
                     if retry:
@@ -1006,6 +1152,8 @@ def fetch_in_browser(doi, save_path, cookies, user_agent=None,
                         wait_past_challenge(page)
                         pdf = pdf_url_from_landing(page.content(), page.url, doi)
                     pdf_urls = [pdf] if pdf else []
+                    if not pdf:
+                        _refuse(doi, "nolink")
                     if verbose and not pdf:
                         print(f"  institutional (browser): no citation_pdf_url at {page.url}")
                 for url in pdf_urls:
@@ -1026,6 +1174,10 @@ def fetch_in_browser(doi, save_path, cookies, user_agent=None,
                               f"{' PDF' if data else ''}")
                     if data and _write_pdf_bytes(data, save_path):
                         return url
+                    if _is_crawl_gate(info.get("url") or ""):
+                        _refuse(doi, "gate")
+                    elif info.get("status") in (200, 401, 403):
+                        _refuse(doi, "paywall")
             finally:
                 browser.close()
     except Exception as exc:      # noqa: BLE001 - never fail a record on this
@@ -1053,15 +1205,31 @@ def fetch(doi, save_path, cookies_path, verbose=False,
     except (OSError, ValueError) as exc:
         return None, [f"cookie file could not be read ({type(exc).__name__})"]
     user_agent = load_user_agent(cookies_path)
+    site = _site_of(doi)
+    if gate_is_up(site):
+        _refuse(doi, "skipped")
+        _note_attempt(doi, False)
+        return None, [_REFUSAL_TEXT[_settle(doi, False)]]
+    _pace(site)
     url, challenged = fetch_with_cookies(doi, save_path, cookies, verbose=verbose,
                                          user_agent=user_agent)
-    if not url and challenged:
+    if not url and challenged and not gate_is_up(site):
+        # The browser's answer supersedes the plain request's: it can get past
+        # a gate the request met. Keep the first only if the browser adds none.
+        with _stats_lock:
+            first = _refusals.pop(doi, None)
         url = fetch_in_browser(doi, save_path, cookies, user_agent=user_agent,
                                verbose=verbose)
+        if not url and first:
+            with _stats_lock:
+                _refusals.setdefault(doi, first)
     if not url:
         _note_attempt(doi, False)
-        return None, ["the publisher did not serve a PDF with these cookies "
+        kind = _settle(doi, False)
+        return None, [_REFUSAL_TEXT.get(kind) or
+                      "the publisher did not serve a PDF with these cookies "
                       "(expired session, or no subscription)"]
+    _settle(doi, True)
     if on_download:
         on_download(save_path, url)
     if accept is None or accept(save_path, url):
