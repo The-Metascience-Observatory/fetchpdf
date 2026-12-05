@@ -186,6 +186,7 @@ SOURCE_DISPLAY_NAMES = {
     "figshare": "figshare",
     "ia_scholar": "InternetArchive Scholar",
     "openalex": "OpenAlex",
+    "openalex_content": "OpenAlex (full-text API)",
     "osf": "OSF",
     "pmc": "PMC",
     "pmid_direct": "PubMed",
@@ -7689,6 +7690,162 @@ def _retry_batch(dois, batch_kwargs):
     return recovered
 
 
+def _openalex_offer_applies(args) -> bool:
+    """A PDF-keeping run that did not limit itself to the library route."""
+    return _cookie_offer_applies(args) and not getattr(args, "cookies_only", False)
+
+
+def _record_save_path(doi, output_dir, make_subfolder=False) -> str:
+    """Where the batch worker would have saved *doi*'s PDF."""
+    safe = doi_to_safe_filename(doi)
+    record_dir = os.path.join(output_dir, safe) if make_subfolder else output_dir
+    save_path = os.path.join(record_dir, f"{safe}.pdf")
+    if not make_subfolder:
+        save_path = _xml_fallback_save_path(save_path)
+    return save_path
+
+
+def _drop_from_failed_csv(output_dir, recovered) -> None:
+    """Remove *recovered* DOIs from failed_dois.csv; the rest stay as written."""
+    import csv as _csv
+    gone = {str(d).strip().lower() for d in recovered}
+    csv_path = os.path.join(output_dir, "failed_dois.csv")
+    try:
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            rows = list(_csv.reader(f))
+    except OSError:
+        return
+    if not rows or not gone:
+        return
+    header, body = rows[0], rows[1:]
+    col = header.index("doi") if "doi" in header else 1
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        writer = _csv.writer(f)
+        writer.writerow(header)
+        writer.writerows(r for r in body
+                         if len(r) <= col or r[col].strip().lower() not in gone)
+
+
+def _duration(seconds) -> str:
+    if seconds is None:
+        return ""
+    hours, minutes = divmod(int(seconds) // 60, 60)
+    return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m"
+
+
+def _offer_openalex_content(failed, save_path_for, verbose=False):
+    """End of run: offer to buy the failed papers' PDFs from OpenAlex.
+
+    Asks OpenAlex which of *failed* it holds a PDF of (one list call per 50
+    DOIs, $0.0001 each), then says how many, what they cost and what the
+    OPENALEXAPIKEY key can spend, and asks. Nothing is bought without a yes,
+    so pipes, cron and --json only get the counts. *save_path_for(doi)* names
+    where each PDF goes. Returns the identifiers (as given in *failed*) whose
+    PDF was downloaded and passed the identity check.
+    """
+    from . import openalex_content as oac
+
+    by_doi = {}
+    for ident in failed:
+        doi = resolve_identifier_to_doi(str(ident), verbose=verbose)
+        if doi and doi.lower() not in by_doi:
+            by_doi[doi.lower()] = (ident, doi)
+    if not by_doi:
+        return []
+    key = oac.api_key()
+    available = oac.find_available([doi for _, doi in by_doi.values()], key=key)
+    if not available:
+        return []
+    n = len(available)
+    noun = "paper is" if n == 1 else "papers are"
+
+    print()
+    if not key:
+        print(f"📚 {n} of the failed {noun} available through OpenAlex's full-text API "
+              f"(about {oac.money(n * oac.DEFAULT_PDF_PRICE_USD)}).")
+        print("   Downloading them needs an OpenAlex API key: set OPENALEXAPIKEY in "
+              ".env.local (a free key includes $1 of downloads a day).")
+        return []
+
+    bal = oac.balance(key)
+    price = bal.pdf_price_usd if bal else oac.DEFAULT_PDF_PRICE_USD
+    print(f"📚 {n} {noun} available through OpenAlex's full-text API, "
+          f"and it will cost {oac.money(n * price)} ({oac.money(price)} each).")
+    if bal is None:
+        print("   Could not read your OpenAlex API key's credit right now.")
+    else:
+        parts = [f"{oac.money(bal.daily_remaining_usd, floor=True)} of today's daily allowance"]
+        if bal.prepaid_remaining_usd > 0:
+            parts.append(f"{oac.money(bal.prepaid_remaining_usd, floor=True)} prepaid")
+        resets = _duration(bal.resets_in_seconds)
+        print(f"   Your API key has {oac.money(bal.available_usd, floor=True)} credit available "
+              f"({' + '.join(parts)}" + (f"; the daily allowance resets in {resets}" if resets else "")
+              + ").")
+
+    can = oac.affordable(n, bal)
+    if can == 0:
+        print("   That is not enough for any of them; nothing was downloaded.")
+        return []
+    if not _stdio_is_interactive():
+        print("   Not downloaded: this run has no terminal to ask. Re-run the failures "
+              "(failed_dois.csv has a doi column) in a terminal to be asked.")
+        return []
+    items = list(available.values())
+    if can < n:
+        print(f"   That covers {can} of the {n}.")
+        question = (f"   Would you like to download {can} of them, for "
+                    f"{oac.money(can * price)}? [y/N]: ")
+        items = items[:can]
+    else:
+        question = "   Would you like to download those papers? [y/N]: "
+    if not _ask_yes(question):
+        return []
+
+    idents = {it.doi.lower(): by_doi[it.doi.lower()][0] for it in items}
+
+    def accept(item, path):
+        if not _accept_downloaded_pdf(path, item.doi, item.pdf_url, verbose=verbose):
+            return False
+        _note_download_url(path, item.pdf_url)
+        return True
+
+    def report(i, total, item, reason):
+        if reason is None:
+            print(f"   [{i}/{total}] ✅ {item.doi}")
+        else:
+            print(f"   [{i}/{total}] ❌ {item.doi}: {reason}")
+
+    print(f"\n⬇️  Downloading {len(items)} PDF(s) from OpenAlex...")
+    try:
+        kept = oac.download_many(items, save_path_for, key, accept, report)
+    except KeyboardInterrupt:
+        print("\n   OpenAlex download cancelled.")
+        return []
+    after = oac.balance(key)
+    spent = ""
+    if bal is not None and after is not None:
+        spent = f"; spent {oac.money(max(0.0, bal.available_usd - after.available_usd))}"
+    print(f"📚 OpenAlex: downloaded {len(kept)} of {len(items)}{spent}.")
+    return [idents[it.doi.lower()] for it in kept]
+
+
+def _openalex_after_batch(failed, args):
+    """The OpenAlex offer for a batch: (still failed, number recovered)."""
+    def save_path_for(doi):
+        return _record_save_path(doi, args.output_dir, args.make_subfolder)
+    try:
+        recovered = _offer_openalex_content(failed, save_path_for, verbose=args.verbose)
+    except Exception as exc:      # noqa: BLE001 - never lose the run's results to this
+        print(f"   OpenAlex check failed ({type(exc).__name__}: {str(exc)[:200]}).")
+        return failed, 0
+    if not recovered:
+        return failed, 0
+    gone = set(recovered)
+    _drop_from_failed_csv(args.output_dir,
+                          [resolve_identifier_to_doi(str(d)) or d for d in recovered])
+    return [d for d in failed if d not in gone], len(gone)
+
+
 def _print_source_timing():
     """Print the seconds-per-hit ranking. Terminal only -- no file written."""
     rows = source_timing_rows()
@@ -8708,6 +8865,9 @@ def _main(argv=None, json_out=None):
             recovered = set(_offer_cookie_import(failed, lambda ds: _retry_batch(ds, kw)))
             failed = [d for d in failed if d not in recovered]
             success_count += len(recovered)
+        if failed and _openalex_offer_applies(args):
+            failed, gained = _openalex_after_batch(failed, args)
+            success_count += gained
 
         print("\n" + "=" * 60)
         print(f"✅ Success: {success_count}/{len(dois)} ({success_count/max(len(dois), 1)*100:.1f}%)")
@@ -8760,6 +8920,9 @@ def _main(argv=None, json_out=None):
             recovered = set(_offer_cookie_import(failed, lambda ds: _retry_batch(ds, kw)))
             failed = [d for d in failed if d not in recovered]
             success_count += len(recovered)
+        if failed and _openalex_offer_applies(args):
+            failed, gained = _openalex_after_batch(failed, args)
+            success_count += gained
 
         print("\n" + "=" * 60)
         print(f"✅ Success: {success_count}/{len(identifiers)} ({success_count/max(len(identifiers), 1)*100:.1f}%)")
@@ -8888,6 +9051,15 @@ def _main(argv=None, json_out=None):
             if _offer_cookie_import([resolved_identifier or args.doi], _retry_single,
                                     xml_only=bool(result)):
                 result = retried[-1]
+        if not result and _openalex_offer_applies(args):
+            try:
+                if _offer_openalex_content([resolved_identifier or args.doi],
+                                           lambda _doi: save_path, verbose=args.verbose):
+                    result = save_path
+                    _record_source(source_out, "openalex_content")
+            except Exception as exc:      # noqa: BLE001
+                print(f"   OpenAlex check failed ({type(exc).__name__}: {str(exc)[:200]}).")
+
 
         # No PDF, only the XML: give it a folder, its figures, and a rendering.
         xml_fallback = _is_xml_fallback(result, _tiered) and not args.no_xml_fallback_extras

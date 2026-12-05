@@ -94,7 +94,7 @@ too. API keys are **optional** but improve rate limits and reliability:
 EMAIL=your@email.com
 
 # Optional — improves rate limits / avoids throttling
-OPENALEXAPIKEY=your_openalex_key           # OpenAlex: fewer 429 rate-limit errors
+OPENALEXAPIKEY=your_openalex_key           # OpenAlex: fewer 429s; paid full-text PDFs at end of run
 SEMANTIC_SCHOLAR_API_KEY=your_s2_key        # Semantic Scholar: 1 → 10 req/s
 ENTREZ_EUTILS_API_KEY=your_ncbi_key         # NCBI E-utilities: 3 → 10 req/s
 COREAPIKEY=your_core_key                   # CORE: 40M+ OA papers from core.ac.uk
@@ -111,6 +111,24 @@ OPENROUTER_API_KEY=your_openrouter_key      # the retrieval agent's second backe
 # Required by fetchpdf-pubpeer — PubPeer rejects keyless requests
 PUBPEER_DEVKEY=your_pubpeer_key
 ```
+
+**OpenAlex full-text PDFs (paid, asked first).** When a run ends with papers it
+could not fetch, fetchpdf asks OpenAlex which of them it holds a PDF of (one
+list call per 50 DOIs, $0.0001 each) and, in a terminal, asks before buying:
+
+```
+📚 12 papers are available through OpenAlex's full-text API, and it will cost $0.12 ($0.01 each).
+   Your API key has $0.98 credit available ($0.98 of today's daily allowance; the daily allowance resets in 4h 06m).
+   Would you like to download those papers? [y/N]:
+```
+
+The credit is the key's free daily allowance ($1/day, reset at midnight UTC)
+plus any prepaid balance, read from OpenAlex's free `/rate-limit` endpoint. When
+it covers only some of the papers, only those are offered. Each PDF goes through
+the same identity check as every other source, and recovered papers leave
+`failed_dois.csv`. Pipes, cron and `--json` runs print the counts and buy
+nothing; `--cookies-only`, `--abstract-only` and the XML-only modes skip it.
+Without `OPENALEXAPIKEY` the run only says how many are available.
 
 **What the keys change** (the rates are fetchpdf's own per-host throttles, set in
 [`ladder.json`](fetchpdf/retrieval/ladder.json)):
