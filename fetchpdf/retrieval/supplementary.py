@@ -434,6 +434,8 @@ class _Run:
         self.artifact_bytes_written = 0
         #: Computed sha256 -> index. Authoritative, and the only cross-origin key.
         self.by_hash: Dict[str, int] = {}
+        #: Lower-cased paths written this run, so two files never share one.
+        self.paths_written: set = set()
         #: Provider-declared digest -> index. Kept apart from by_hash because a
         #: declared md5 and a computed sha256 are not comparable; conflating them
         #: would make every declared-checksum lookup a guaranteed miss.
@@ -808,7 +810,9 @@ class _Run:
             # own SI has no other namespace; a deposit does, and forcing it into
             # the flat one buried four real files under 199 members of a
             # vendored Stata package in a single record.
-            filename = _safe_member_name(entry.basename, extension, index)
+            filename = _unique_name(
+                artifact_dir, _safe_member_name(entry.basename, extension, index),
+                index, self.paths_written)
             final = os.path.join(artifact_dir, filename)
             filename = os.path.join(os.path.basename(artifact_dir), filename)
         else:
@@ -1509,6 +1513,25 @@ def si_filename(stem_basename: str, index: int, original_name: str, extension: s
     return f"{stem_basename}{INFIX}_{index}{descriptor}{extension}"
 
 
+def _unique_name(directory: str, filename: str, index: int, taken: set) -> str:
+    """filename, or filename with `_{index}` before its extension if this run
+    has already written that path.
+
+    Two different files must never share a path: os.replace would silently
+    overwrite the first, the manifest would hold two records for one file, and
+    every later repair would refetch one over the other. Compared without case
+    because macOS and Windows filesystems ignore it. Per run, not per disk: a
+    re-run that rewrites its own earlier file keeps the same name.
+    """
+    stem, ext = os.path.splitext(filename)
+    candidate, n = filename, 0
+    while os.path.join(directory, candidate).lower() in taken:
+        n += 1
+        candidate = f"{stem}_{index}{ext}" if n == 1 else f"{stem}_{index}_{n}{ext}"
+    taken.add(os.path.join(directory, candidate).lower())
+    return candidate
+
+
 def _safe_member_name(original: str, extension: str, index: int) -> str:
     """A deposit file's own name, made safe for every filesystem.
 
@@ -1516,7 +1539,10 @@ def _safe_member_name(original: str, extension: str, index: int) -> str:
     per-deposit directory it is unambiguous, and "MainStudy_UK_raw.csv" is far
     more use to a reader than "_supplementary_info_7". Same whitelist as
     _descriptor, so Windows-forbidden characters and path traversal are both
-    handled; the index only breaks ties.
+    handled; the index names a file whose own name cleans to nothing.
+
+    Cleaning is lossy: "a b.csv" and "a_b.csv" both come out "a_b.csv". The
+    caller must pass the result through `_unique_name` before writing.
     """
     base = os.path.basename(str(original or "").replace("\\", "/"))
     stem, dot_ext = os.path.splitext(base)

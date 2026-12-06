@@ -28,6 +28,7 @@ import xml.etree.ElementTree as ET
 from typing import List, Optional, Tuple
 
 from .artifact import ValidationResult
+from .classify import looks_like_html
 from ._util import localname as _localname
 from ._util import normalise_doi as _normalise_doi
 
@@ -125,7 +126,6 @@ def _citation_doi_mismatch(tree, requested_doi: Optional[str]) -> Optional[str]:
     return declared
 
 
-_HTML_SNIFF_RE = re.compile(rb"^\s*(?:<!doctype\s+html|<html\b)", re.IGNORECASE)
 
 
 def _iterfind(root, *names) -> List[ET.Element]:
@@ -141,7 +141,7 @@ def parse_xml(content: bytes) -> Tuple[Optional[ET.Element], str]:
     """Parse, returning (root, error). Never raises."""
     if not content:
         return None, "empty response"
-    if _HTML_SNIFF_RE.match(content):
+    if looks_like_html(content):
         # An HTML error page served where XML was requested. Worth its own
         # message: "not well-formed" would send someone hunting for an encoding
         # bug that is not there.
@@ -357,7 +357,10 @@ def validate_t2(content: bytes, min_chars: int = 5000,
         )
     checks.append("citation-doi-consistent")
 
-    body_text = " ".join(tree.itertext()) if hasattr(tree, "itertext") else text
+    # Text a reader sees. Inline <script>/<style> is not prose, and counting it
+    # let a JS-rendered shell (no article, 8 KB of bundled code) clear the
+    # full-text and abstract-stub floors.
+    body_text = " ".join(tree.xpath(_VISIBLE_TEXT_XPATH))
     body_text = re.sub(r"\s+", " ", body_text).strip()
     n_chars = len(body_text)
 
@@ -430,6 +433,14 @@ def has_empty_table_containers(content: bytes) -> bool:
             if _localname(cell.tag) in ("td", "th") and "".join(cell.itertext()).strip():
                 return False
     return True
+
+
+#: Every text node outside script, style, noscript and template. Comments are
+#: not text nodes, so they are left out as well.
+_VISIBLE_TEXT_XPATH = (
+    "//text()[not(ancestor::script or ancestor::style"
+    " or ancestor::noscript or ancestor::template)]"
+)
 
 
 def _parse_html(text: str):

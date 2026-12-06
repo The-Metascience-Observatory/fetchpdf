@@ -359,8 +359,29 @@ def enumerate_zenodo(ids, ctx) -> List[SupplementFile]:
 # -- OSF --------------------------------------------------------------------
 
 
+#: Registrants whose DOIs are OSF GUIDs: OSF itself, OSF Preprints, PsyArXiv,
+#: SocArXiv. Only under these may a bare five-character suffix be read as one.
+_OSF_DOI_PREFIXES = ("10.17605/", "10.31219/", "10.31234/", "10.31235/")
+
+
+def osf_id_from_doi(doi: Optional[str]) -> Optional[str]:
+    """The OSF GUID a DOI names, or None.
+
+    `osf.io/<id>` anywhere in the DOI is one. A bare five-character suffix is
+    one only under an OSF registrant: read on any DOI, it turned 10.2307/40001
+    and 10.1037/a0012 into GUIDs, and OSF GUIDs are allocated densely enough
+    that such a guess lists some unrelated project's files as this paper's.
+    """
+    found = match_id(doi, r"osf\.io/([a-z0-9]+)")
+    if found:
+        return found
+    if str(doi or "").lower().startswith(_OSF_DOI_PREFIXES):
+        return match_id(doi, r"/([a-z0-9]{5})$")
+    return None
+
+
 def enumerate_osf(ids, ctx) -> List[SupplementFile]:
-    osf_id = match_id(ids.doi, r"osf\.io/([a-z0-9]+)") or match_id(ids.doi, r"/([a-z0-9]{5})$")
+    osf_id = osf_id_from_doi(ids.doi)
     if not osf_id:
         return []
 

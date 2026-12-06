@@ -211,7 +211,15 @@ def fetch_atypon_supplements(ids, ctx) -> List[SupplementFile]:
                     ctx.log("    atypon SI: no suppl_file links on the listing page")
                     return []
 
-                for index, href in enumerate(dict.fromkeys(links)):
+                # De-duplicated hrefs, each with the DOM position of its first
+                # link. Pages repeat a file's link (text and icon), and nth()
+                # counts every match: clicking nth(index) of the de-duplicated
+                # list drifted onto the wrong file after the first repeat.
+                first_position = {}
+                for position, link in enumerate(links):
+                    first_position.setdefault(link, position)
+
+                for index, (href, position) in enumerate(first_position.items()):
                     if index >= _MAX_FILES:
                         ctx.log(f"    atypon SI: stopping at {_MAX_FILES} files")
                         break
@@ -224,7 +232,7 @@ def fetch_atypon_supplements(ids, ctx) -> List[SupplementFile]:
                         # nothing and times out.
                         with page.expect_download(
                                 timeout=_DOWNLOAD_TIMEOUT_MS) as download:
-                            page.locator('a[href*="suppl_file"]').nth(index).click(
+                            page.locator('a[href*="suppl_file"]').nth(position).click(
                                 timeout=20000)
                         saved = os.path.join(scratch, name)
                         download.value.save_as(saved)

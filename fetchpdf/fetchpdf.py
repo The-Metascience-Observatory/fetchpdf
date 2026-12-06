@@ -12,7 +12,6 @@ import subprocess
 import collections
 import threading
 from collections import namedtuple
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import requests
 import urllib3
@@ -28,6 +27,7 @@ from ._env import (
 from ._http import (USER_AGENT, POLITE_USER_AGENT, headers_for,
                     elsevier_first_page_only, elsevier_headers)
 from .retrieval._util import unlink as _unlink_quietly
+from . import _prompt
 
 # The ID Converter moved: www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/ now 301s
 # here. requests follows the redirect, so the old URL still worked -- it just
@@ -35,7 +35,7 @@ from .retrieval._util import unlink as _unlink_quietly
 IDCONV_URL = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
 
 # Session-level state for providers that should be disabled after a fatal auth error.
-# These are shared across all ThreadPoolExecutor workers in a single batch run, so
+# These are shared across all batch worker threads in a single run, so
 # the check-then-act that sets the flag is guarded by a lock (mirrors _PUBMED_WEB_LOCK).
 _CORE_SESSION_DISABLED = False
 _CORE_SESSION_LOCK = threading.Lock()
@@ -130,40 +130,6 @@ def _core_note_success() -> None:
     global _CORE_TIMEOUT_COUNT
     with _CORE_SESSION_LOCK:
         _CORE_TIMEOUT_COUNT = 0
-
-
-class _DaemonThreadPoolExecutor(ThreadPoolExecutor):
-    """A ThreadPoolExecutor whose workers cannot keep the process alive.
-
-    Needed because BOTH of the interpreter's exit-time joins have to be
-    defeated, and each needs a different remedy:
-
-      * threading._shutdown() joins every non-daemon thread. Only daemon
-        threads escape it, and .daemon cannot be assigned once a thread is
-        running ("cannot set daemon status of active thread"), so the flag has
-        to be set at construction -- hence this subclass rather than a fix-up
-        applied afterwards.
-      * concurrent.futures._python_exit() joins every thread in its module
-        registry regardless of daemon status; _unregister_pool_from_atexit()
-        below removes them from it.
-
-    Verified: with only one of the two, a wedged worker still hangs the process
-    after the summary prints. With both, the interpreter exits cleanly.
-    """
-
-    def _adjust_thread_count(self):
-        _real_thread = threading.Thread
-
-        class _DaemonThread(_real_thread):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                self.daemon = True
-
-        threading.Thread = _DaemonThread
-        try:
-            super()._adjust_thread_count()
-        finally:
-            threading.Thread = _real_thread
 
 
 #: Pretty names for the per-record success line. Keys are the labels passed to
@@ -723,6 +689,13 @@ def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=Fals
             _unlink_quietly(save_path)
             return False
 
+    # A PMID-only record ("pmid:123") has no DOI to look a title up by: asking
+    # Crossref for it costs a 404 and files the record as "unverified because
+    # Crossref was unreachable", which is untrue. The file check above is all
+    # that can be done for it.
+    if not (doi or "").strip().startswith("10."):
+        return True
+
     from .retrieval.pdf_identity import TRUNCATED, WALL, WRONG, verify_pdf_identity
     from .retrieval.resolve import arxiv_id_from_doi
 
@@ -898,47 +871,6 @@ def _quiet_close(browser) -> None:
     except Exception:
         pass
 
-
-def _unregister_pool_from_atexit(executor) -> bool:
-    """Let the interpreter exit without joining this pool's worker threads.
-
-    concurrent.futures installs a `_python_exit` hook that join()s every live
-    pool thread at shutdown. A worker blocked in a socket read therefore keeps
-    the process alive indefinitely *after* the batch summary has printed --
-    shutdown(wait=False, cancel_futures=True) does not help, because the join
-    happens later and unconditionally. That is the end-of-run stall.
-
-    Dropping the threads from that registry is what does the work: _python_exit
-    only joins what it finds there. (Setting .daemon is NOT an option -- CPython
-    raises "cannot set daemon status of active thread" once a thread is running,
-    and these already are.) Threading's own _shutdown still joins non-daemon
-    threads, but a thread absent from the futures registry never receives the
-    None sentinel, so it stays parked in its socket read and the interpreter's
-    normal teardown is not gated on it.
-
-    Streamed downloads go through a .part file and os.replace (see
-    _stream_pdf_to), so a worker abandoned mid-download costs a temp file,
-    not a corrupt artifact.
-
-    Returns False if CPython's internals have moved, in which case the caller
-    still works -- it just keeps the old blocking-at-exit behaviour.
-    """
-    try:
-        import concurrent.futures.thread as _cft
-    except Exception:
-        return False
-    try:
-        registry = getattr(_cft, "_threads_queues", None)
-        if registry is None:
-            return False
-        threads = list(getattr(executor, "_threads", ()) or ())
-        if not threads:
-            return False
-        for thread in threads:
-            registry.pop(thread, None)
-        return True
-    except Exception:
-        return False
 
 # Suppress InsecureRequestWarning when we fall back to verify=False for sites with SSL issues
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -2038,7 +1970,7 @@ def _prompt_choice(n_existing, n_total, output_dir):
     print()
     while True:
         try:
-            answer = input("Choice [s]: ").strip().lower()
+            answer = _prompt.ask("Choice [s]: ").lower()
         except EOFError:
             # stdin closed underneath us mid-prompt. Take the default rather
             # than looping forever on a stream that will never yield a line.
@@ -2300,6 +2232,27 @@ def try_download_with_session(url: str, save_path: str, referer: str = None, ver
     return False
 
 
+def _download_and_accept(url: str, save_path: str, doi: str, verbose=False,
+                         referer: str = None) -> bool:
+    """Download url to save_path and keep it only if it is this record's PDF.
+
+    `try_download` accepts any body labelled application/pdf, so on its own it
+    keeps a login wall or a cited paper as a success. Every chain route that
+    saves a file goes through here, so the identity check cannot be skipped by
+    a route that forgot it. A URL already refused for this record is not
+    fetched again.
+    """
+    if _already_rejected(doi, url):
+        if verbose:
+            print(f"  Skipping URL already refused for this record: {url[:90]}")
+        return False
+    if referer is None:
+        ok = try_download(url, save_path, verbose)
+    else:
+        ok = try_download_with_session(url, save_path, referer=referer, verbose=verbose)
+    return ok and _accept_downloaded_pdf(save_path, doi, url, verbose)
+
+
 def _is_plausible_http_url(url: str) -> bool:
     if not isinstance(url, str):
         return False
@@ -2536,6 +2489,10 @@ def try_landing_page_pdf_fallback(doi: str, landing_url: str, save_path: str, ve
     """Try publisher/repository-specific and scraped links from a landing page."""
     if not landing_url or not _is_plausible_http_url(landing_url):
         return False
+    if _already_rejected(doi, landing_url):
+        if verbose:
+            print(f"  Skipping landing URL already refused for this record: {landing_url[:90]}")
+        return False
 
     try:
         landing_resp = requests.get(
@@ -2560,10 +2517,21 @@ def try_landing_page_pdf_fallback(doi: str, landing_url: str, save_path: str, ve
             return False
 
     # Landing already resolved to a PDF.
+    # Judged like any other download: written whole or not at all, and kept
+    # only if it is this record's PDF.
     if landing_resp.status_code == 200 and "pdf" in (landing_resp.headers.get("content-type", "").lower()):
-        with open(save_path, "wb") as f:
-            f.write(landing_resp.content)
+        part = save_path + ".part"
+        try:
+            with open(part, "wb") as f:
+                f.write(landing_resp.content)
+            os.replace(part, save_path)
+        except BaseException:
+            _unlink_quietly(part)
+            raise
         _note_download_url(save_path, landing_resp.url)
+        if not _accept_downloaded_pdf(save_path, doi, landing_resp.url, verbose):
+            _note_rejected(doi, landing_url)   # the redirect's start, too
+            return False
         if verbose:
             print(f"✅ Landing page resolved directly to PDF for {doi}")
         return True
@@ -2654,30 +2622,24 @@ def try_landing_page_pdf_fallback(doi: str, landing_url: str, save_path: str, ve
             if verbose:
                 print(f"  Skipping preview endpoint: {candidate[:100]}")
             continue
-        if _already_rejected(doi, candidate):
+        # A valid PDF is not necessarily THIS paper's PDF: on a page whose own
+        # PDF is bot-walled, the first candidate that returns application/pdf
+        # is a document from the reference list. _download_and_accept judges it.
+        if _download_and_accept(candidate, save_path, doi, verbose):
             if verbose:
-                print(f"  Skipping URL already refused for this record: {candidate[:90]}")
-            continue
-        if try_download(candidate, save_path, verbose):
-            # A valid PDF is not necessarily THIS paper's PDF. Before this
-            # check, the first candidate that returned application/pdf ended
-            # the search -- and on a page whose own PDF is bot-walled, that is
-            # a document from the reference list.
-            if _accept_downloaded_pdf(save_path, doi, candidate, verbose):
-                if verbose:
-                    print(f"✅ Landing-page extracted PDF success for {doi}")
-                return True
+                print(f"✅ Landing-page extracted PDF success for {doi}")
+            return True
         # The session retry costs a second full timeout on the same URL, so it is
         # capped far tighter than the candidate list. _collect_landing_page_candidates
         # puts the high-signal sources first (citation_pdf_url, og:pdf), and those
         # are the only ones where visiting a referer first has ever mattered.
-        if index < _LANDING_SESSION_RETRIES and try_download_with_session(
-            candidate, save_path, referer=final_landing, verbose=verbose
+        # A candidate the identity check just refused is skipped by the helper.
+        if index < _LANDING_SESSION_RETRIES and _download_and_accept(
+            candidate, save_path, doi, verbose, referer=final_landing
         ):
-            if _accept_downloaded_pdf(save_path, doi, candidate, verbose):
-                if verbose:
-                    print(f"✅ Landing-page session PDF success for {doi}")
-                return True
+            if verbose:
+                print(f"✅ Landing-page session PDF success for {doi}")
+            return True
 
     return False
 
@@ -2730,7 +2692,7 @@ def try_escholarship_via_pubmed(doi: str, save_path: str, verbose=False) -> bool
             item_url = f"https://escholarship.org/uc/item/{item_id}"
             # eScholarship PDF URL pattern: /content/qt{item_id}/{item_id}.pdf
             pdf_url = f"https://escholarship.org/content/qt{item_id}/qt{item_id}.pdf"
-            if try_download_with_session(pdf_url, save_path, referer=item_url, verbose=verbose):
+            if _download_and_accept(pdf_url, save_path, doi, verbose, referer=item_url):
                 if verbose:
                     print(f"✅ eScholarship (PubMed LinkOut) success for {doi}")
                 return True
@@ -2785,7 +2747,7 @@ def try_pmid_direct_pdf_fallback(pmid: str, save_path: str, verbose=False, allow
             f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/?pdf=1",
         ]
         for url in pmc_candidates:
-            if try_download(url, save_path, verbose):
+            if _download_and_accept(url, save_path, f"pmid:{pmid}", verbose):
                 if verbose:
                     print(f"✅ PMID native PMCID route success for PMID {pmid}")
                 return True
@@ -2804,7 +2766,7 @@ def try_pmid_direct_pdf_fallback(pmid: str, save_path: str, verbose=False, allow
                     url = (u.get("url") or "").strip()
                     if not url:
                         continue
-                    if try_download(url, save_path, verbose):
+                    if _download_and_accept(url, save_path, f"pmid:{pmid}", verbose):
                         if verbose:
                             print(f"✅ PMID native Europe PMC URL success for PMID {pmid}")
                         return True
@@ -2843,7 +2805,7 @@ def try_pmid_direct_pdf_fallback(pmid: str, save_path: str, verbose=False, allow
                 print(f"  PMID native PubMed provider candidates: {len(deduped)}")
 
             for url in deduped[:20]:
-                if try_download(url, save_path, verbose):
+                if _download_and_accept(url, save_path, f"pmid:{pmid}", verbose):
                     if verbose:
                         print(f"✅ PMID native PubMed direct URL success for PMID {pmid}")
                     return True
@@ -3147,9 +3109,7 @@ def _try_oa_location_urls(doi, candidates, save_path, verbose=False) -> bool:
             return True
         if is_direct and direct_left > 0 and not _already_rejected(doi, url):
             direct_left -= 1
-            if try_download(url, save_path, verbose) and _accept_downloaded_pdf(
-                save_path, doi, url, verbose
-            ):
+            if _download_and_accept(url, save_path, doi, verbose):
                 return True
         if landing_left > 0:
             landing_left -= 1
@@ -3773,8 +3733,8 @@ def try_core_fallback(doi: str, save_path: str, verbose=False):
         # 10.1111/psyp.14329 the only hit with a downloadUrl was a six-page
         # Spanish "Informe final del proyecto" by the same authors, while the
         # work whose title matched had no file at all (2026-09-02). The identity
-        # check refuses such bytes afterwards; refusing the hit by its own
-        # title first spares the download and the misleading "success" line.
+        # check in _download_and_accept refuses such bytes afterwards; refusing
+        # the hit by its own title first spares the download.
         # A hit with no title, or an article whose title is unknown, is left
         # for the identity check to judge.
         wanted_title = _title_for(doi, verbose=verbose)
@@ -3798,7 +3758,7 @@ def try_core_fallback(doi: str, save_path: str, verbose=False):
                 continue
             if verbose:
                 print(f"  CORE: trying downloadUrl: {download_url[:120]}")
-            if try_download(download_url, save_path, verbose):
+            if _download_and_accept(download_url, save_path, doi, verbose):
                 if verbose:
                     print(f"✅ CORE success for {doi}")
                 return True
@@ -4204,7 +4164,7 @@ def try_doaj_fallback(doi: str, save_path: str, verbose=False):
         results = data.get("results", []) or []
         for rec in results[:10]:
             for candidate in _extract_pdf_links_from_doaj_record(rec):
-                if try_download(candidate, save_path, verbose):
+                if _download_and_accept(candidate, save_path, doi, verbose):
                     if verbose:
                         print(f"✅ DOAJ success for {doi}")
                     return True
@@ -4235,8 +4195,12 @@ def _collect_datacite_candidate_urls(datacite_attributes: dict):
             continue
         identifier = rid.get("relatedIdentifier")
         relation = (rid.get("relationType") or "").lower()
+        # Only relations that name THIS work in another place. IsSupplementTo
+        # points at the parent paper, IsCitedBy and References at other
+        # people's papers: each is a different document, and a download from
+        # one of them is somebody else's PDF saved as this record's.
         if isinstance(identifier, str) and identifier.startswith("http"):
-            if relation in {"issupplementto", "isversionof", "isidenticalto", "iscitedby", "references"}:
+            if relation in {"isversionof", "isidenticalto"}:
                 urls.append(identifier)
 
     return _dedupe_keep_order(urls)
@@ -4280,7 +4244,7 @@ def try_datacite_fallback(doi: str, save_path: str, verbose=False):
         attributes = ((r.json() or {}).get("data") or {}).get("attributes") or {}
         candidates = _collect_datacite_candidate_urls(attributes)
         for candidate in candidates[:12]:
-            if try_download(candidate, save_path, verbose):
+            if _download_and_accept(candidate, save_path, doi, verbose):
                 if verbose:
                     print(f"✅ DataCite success for {doi}")
                 return True
@@ -4322,7 +4286,7 @@ def try_apa_supplemental_fallback(doi: str, save_path: str, verbose=False):
         for candidate in candidates:
             # Direct PDF supplemental
             if candidate.lower().endswith(".pdf"):
-                if try_download(candidate, save_path, verbose):
+                if _download_and_accept(candidate, save_path, doi, verbose):
                     if verbose:
                         print(f"✅ APA supplemental PDF success for {doi}")
                     return True
@@ -4378,6 +4342,8 @@ def try_apa_supplemental_fallback(doi: str, save_path: str, verbose=False):
                             continue
 
                     shutil.copyfile(converted_pdf, save_path)
+                    if not _accept_downloaded_pdf(save_path, doi, candidate, verbose):
+                        continue
                     if verbose:
                         print(f"✅ APA supplemental DOCX converted to PDF for {doi}")
                     return True
@@ -4858,7 +4824,7 @@ def _fetch_pdf_chain(doi,
                 ]
 
                 for url in candidate_urls:
-                    if try_download(url, save_path, verbose):
+                    if _download_and_accept(url, save_path, doi, verbose):
                         print(f"✅ OSF direct download success for {doi}")
                         _record_source(_source_out, "osf")
                         return save_path
@@ -5438,7 +5404,7 @@ def _fetch_pdf_chain(doi,
                     )
                 ))
                 for bitstream_url in bitstream_urls[:5]:
-                    if try_download(bitstream_url, save_path, verbose):
+                    if _download_and_accept(bitstream_url, save_path, doi, verbose):
                         if verbose:
                             print(f"✅ PsychArchives bitstream success for {doi}")
                         _record_source(_source_out, "psycharchives")
@@ -5473,7 +5439,7 @@ def _fetch_pdf_chain(doi,
                         reverse=True,
                     )
                     for fobj in pdfs:
-                        if try_download(fobj["links"]["self"], save_path, verbose):
+                        if _download_and_accept(fobj["links"]["self"], save_path, doi, verbose):
                             if verbose:
                                 print(f"✅ Zenodo API success for {doi}")
                             _record_source(_source_out, "zenodo")
@@ -5522,7 +5488,7 @@ def _fetch_pdf_chain(doi,
                     _pmid_cache[0] = str(rec0["pmid"]).strip()
                 if pmcid:
                     epmc_pdf_url = f"https://europepmc.org/articles/{pmcid}?pdf=render"
-                    if try_download(epmc_pdf_url, save_path, verbose):
+                    if _download_and_accept(epmc_pdf_url, save_path, doi, verbose):
                         if verbose: print(f"✅ PMC/EuropePMC success for {doi} ({pmcid})")
                         _record_source(_source_out, "pmc")
                         return save_path
@@ -5618,7 +5584,7 @@ def _fetch_pdf_chain(doi,
             # Direct PDF links in Crossref metadata
             for link in m.get("link", []):
                 if link.get("content-type") == "application/pdf":
-                    if try_download(link.get("URL"), save_path, verbose):
+                    if _download_and_accept(link.get("URL"), save_path, doi, verbose):
                         if (verbose): print(f"✅ Crossref direct link success for {doi}")
                         _record_source(_source_out, "crossref")
                         return save_path
@@ -5632,7 +5598,7 @@ def _fetch_pdf_chain(doi,
                     )))
             # Landing page fallback
             landing = m.get("URL")
-            if try_download(landing, save_path, verbose):
+            if _download_and_accept(landing, save_path, doi, verbose):
                 if (verbose): print(f"✅ Crossref landing page worked for {doi}")
                 _record_source(_source_out, "crossref")
                 return save_path
@@ -5644,7 +5610,7 @@ def _fetch_pdf_chain(doi,
             # Taylor & Francis: try direct /doi/pdf/ URL (works for some OA)
             if landing and "tandfonline.com" in landing:
                 tf_pdf = f"https://www.tandfonline.com/doi/pdf/{doi}"
-                if try_download(tf_pdf, save_path, verbose):
+                if _download_and_accept(tf_pdf, save_path, doi, verbose):
                     if verbose:
                         print(f"✅ Taylor & Francis /doi/pdf/ success for {doi}")
                     _record_source(_source_out, "crossref")
@@ -5690,7 +5656,7 @@ def _fetch_pdf_chain(doi,
                 full_urls = results[0].get("fullTextUrlList", {}).get("fullTextUrl", [])
                 for u in full_urls:
                     if "pdf" in (u.get("url", "").lower()):
-                        if try_download(u["url"], save_path, verbose):
+                        if _download_and_accept(u["url"], save_path, doi, verbose):
                             if (verbose): print(f"✅ EuropePMC success for {doi}")
                             _record_source(_source_out, "europepmc")
                             return save_path
@@ -5718,9 +5684,9 @@ def _fetch_pdf_chain(doi,
             )
             r = requests.get(s2_url, timeout=10, headers=s2_headers, verify=False)
         if r.status_code == 200:
-            pdf_url = r.json().get("openAccessPdf", {}).get("url")
+            pdf_url = (r.json().get("openAccessPdf") or {}).get("url")
             if pdf_url:
-                if try_download(pdf_url, save_path, verbose):
+                if _download_and_accept(pdf_url, save_path, doi, verbose):
                     if (verbose): print(f"✅ Semantic Scholar success for {doi}")
                     _record_source(_source_out, "semantic_scholar")
                     return save_path
@@ -5734,7 +5700,7 @@ def _fetch_pdf_chain(doi,
                     m = re.search(r"psyarxiv\.com/([a-zA-Z0-9]+)", pdf_url, re.IGNORECASE)
                     if m:
                         osf_url = f"https://osf.io/{m.group(1).lower()}/download"
-                        if try_download(osf_url, save_path, verbose):
+                        if _download_and_accept(osf_url, save_path, doi, verbose):
                             if verbose:
                                 print(f"✅ Semantic Scholar (PsyArXiv→OSF) success for {doi}")
                             _record_source(_source_out, "semantic_scholar")
@@ -5874,7 +5840,7 @@ def _fetch_pdf_chain(doi,
         # doi.org may redirect to a 404 (e.g. Acta Biochimica Polonica migrated to Frontiers Partnerships)
         if r.status_code == 404 and doi.lower().startswith("10.18388/abp"):
             fp_url = f"https://www.frontierspartnerships.org/journals/acta-biochimica-polonica/articles/{doi}/pdf"
-            if try_download(fp_url, save_path, verbose):
+            if _download_and_accept(fp_url, save_path, doi, verbose):
                 if verbose:
                     print(f"✅ Frontiers Partnerships (migrated ABP) success for {doi}")
                 _record_source(_source_out, "direct_doi")
@@ -5919,6 +5885,10 @@ def _fetch_pdf_chain(doi,
                                     supp_candidates = _collect_datacite_candidate_urls(rels)
                                     if not supp_candidates:
                                         supp_candidates = [supp_url]
+                                    # Bare try_download, unlike the article routes:
+                                    # this saves the supplement the record itself
+                                    # names (often a zip), which the article
+                                    # identity check would wrongly refuse.
                                     for cand in supp_candidates[:5]:
                                         if try_download(cand, save_path, verbose):
                                             got_supplement = True
@@ -6469,8 +6439,6 @@ def _batch_fetch_pdfs_inner(dois, output_dir, email=None, verbose=False, delay=0
     Everything below is unchanged; the only reason for the split is that the
     wrapper above needs a try/finally around the whole thing.
     """
-    from concurrent.futures import as_completed
-    from concurrent.futures import TimeoutError as FuturesTimeout
 
     os.makedirs(output_dir, exist_ok=True)
 
@@ -7164,7 +7132,6 @@ def _batch_fetch_pdfs_inner(dois, output_dir, email=None, verbose=False, delay=0
 
     source_entries = []  # (path, source) for successful downloads
     source_entries_written = 0
-    completed_count = 0
 
     # --json, one line per input row. The worker fills its own slot and the
     # collection loops below are the only writers: a record abandoned at
@@ -7197,165 +7164,140 @@ def _batch_fetch_pdfs_inner(dois, output_dir, email=None, verbose=False, delay=0
             record = _json_record(identifier, status=JSON_STATUS_FAILED, **fields)
         json_out.write(record)
 
-    if workers <= 1:
-        # Sequential processing - no need for prefix wrapper. The heartbeat still
-        # runs: a single-threaded run can stall just as easily, and with no other
-        # output arriving it is even harder to tell from a finished one.
-        _hb_stop = threading.Event()
-        _hb = threading.Thread(target=_heartbeat, args=(_hb_stop,),
-                               name="fetchpdf-heartbeat", daemon=True)
-        _hb.start()
-        try:
-            for idx, doi in enumerate(dois):
-                r = download_one(doi, idx, total)
-                _emit_record(idx, str(doi).strip())
-                results.append(r)
-                if track_source and len(r) >= 4 and r[1] and r[2] and r[3] and r[3] != "existing":
-                    source_entries.append((r[2], r[3]))
-                completed_count += 1
-                if completed_count % SOURCE_TRACK_INTERVAL == 0 and track_source:
-                    to_add = source_entries[source_entries_written:]
-                    _write_source_tracking(to_add)
-                    source_entries_written = len(source_entries)
-                done = idx + 1
-                if done % progress_interval == 0 or done == total:
-                    success_so_far = sum(1 for r in results if r[1])
-                    _print_rate_update(done, total, success_so_far)
-        finally:
-            _hb_stop.set()
-    else:
+    # ---------------- Running the records ---------------------------------
+    # One daemon thread per record, at most `workers` of them live at once. A
+    # pool cannot do this: threads cannot be killed, so a record abandoned at
+    # --record-timeout keeps its pool thread busy for good, and a pool whose
+    # threads are all wedged starts nothing more. Here an abandoned record's
+    # thread is simply left behind and a fresh one takes its place. Daemon
+    # threads are not joined at exit, so a wedged one cannot hold the process
+    # open after the summary. Streamed downloads go through a .part file and
+    # os.replace, so a thread left mid-download costs a temp file, never a
+    # half-written artifact.
+    #
+    # Sequential runs (workers=1) take the same path. They used to call
+    # download_one directly, where neither --record-timeout nor a per-record
+    # exception guard could apply.
+    from concurrent.futures import Future, FIRST_COMPLETED, wait as _wait_futures
+
+    def _start_record(idx, doi):
+        future = Future()
+
+        def _run():
+            if not future.set_running_or_notify_cancel():
+                return
+            try:
+                future.set_result(download_one(doi, idx, total))
+            except BaseException as exc:    # delivered to the collecting loop
+                future.set_exception(exc)
+
+        threading.Thread(target=_run, name=f"fetchpdf-{idx + 1}", daemon=True).start()
+        return future
+
+    def _failed_row(label):
+        return (label, False, None, None) if track_source else (label, False, None)
+
+    if workers > 1:
         # Parallel processing - install prefix wrapper
         sys.stdout = PrefixedOutput(_original_stdout)
-        # A plain `with ThreadPoolExecutor(...)` calls shutdown(wait=True) on the
-        # way out, which blocks on EVERY submitted task. One wedged record then
-        # holds the whole process open after the other workers have drained --
-        # indistinguishable, from outside, from a hang at the end of the run.
-        # So the executor is driven explicitly and torn down with
-        # cancel_futures, and each result is collected under a deadline.
-        # Daemon workers, deliberately. concurrent.futures registers a
-        # _python_exit hook that unconditionally join()s every pool thread at
-        # interpreter shutdown -- so shutdown(wait=False) alone does NOT let the
-        # process exit while a worker is wedged in a socket read. Verified: the
-        # naive version prints its summary and then hangs forever at exit, which
-        # is precisely the "stalled at the end" symptom. Daemon threads are not
-        # joined, so the interpreter can leave them behind. Safe here because
-        # streamed downloads are written via a .part file and os.replace: a
-        # worker killed mid-flight leaves a temp file, never a half-written PDF.
-        executor = _DaemonThreadPoolExecutor(
-            max_workers=workers, thread_name_prefix="fetchpdf"
-        )
-        _hb_stop = threading.Event()
-        _hb = threading.Thread(target=_heartbeat, args=(_hb_stop,),
-                               name="fetchpdf-heartbeat", daemon=True)
-        _hb.start()
-        try:
-            futures = {
-                executor.submit(download_one, doi, idx, total): idx
-                for idx, doi in enumerate(dois)
-            }
-            # After submit(), not before: pool threads are spawned lazily as work
-            # arrives, so there is nothing to detach until the queue is filled.
-            _unregister_pool_from_atexit(executor)
-            ordered_results = [None] * total
-            completed = 0
-            batch_deadline = (
-                time.monotonic() + batch_timeout if batch_timeout else None
-            )
-            pending = set(futures)
-            for future in as_completed(futures):
-                pending.discard(future)
-                idx = futures[future]
-                doi_label = str(dois[idx]).strip()
+    _hb_stop = threading.Event()
+    _hb = threading.Thread(target=_heartbeat, args=(_hb_stop,),
+                           name="fetchpdf-heartbeat", daemon=True)
+    _hb.start()
+    ordered_results = [None] * total
+    completed = 0
+    batch_deadline = time.monotonic() + batch_timeout if batch_timeout else None
+    running = {}            # Future -> (idx, started_monotonic)
+    next_idx = 0
+
+    def _collect(idx, r):
+        nonlocal completed, source_entries_written
+        ordered_results[idx] = r
+        if track_source and len(r) >= 4 and r[1] and r[2] and r[3] and r[3] != "existing":
+            source_entries.append((r[2], r[3]))
+        completed += 1
+        if completed % SOURCE_TRACK_INTERVAL == 0 and track_source:
+            _write_source_tracking(source_entries[source_entries_written:])
+            source_entries_written = len(source_entries)
+        if completed % progress_interval == 0 or completed == total:
+            success_so_far = sum(1 for x in ordered_results if x is not None and x[1])
+            _print_rate_update(completed, total, success_so_far)
+
+    def _give_up(idx, icon, message, category, detail, json_reason):
+        """Record row idx as failed without a result from its worker."""
+        label = str(dois[idx]).strip()
+        print(f"{icon} {label} - {message}")
+        _record_failure(label, category, detail)
+        # An abandoned thread may yet fill its slot. Emitted from here
+        # regardless, so the stream holds one line per input row and holds it
+        # before the process exits.
+        json_records[idx] = None
+        _emit_record(idx, label, reasons=[json_reason])
+        _collect(idx, _failed_row(label))
+
+    try:
+        while next_idx < total or running:
+            while next_idx < total and len(running) < max(1, workers):
+                running[_start_record(next_idx, dois[next_idx])] = (next_idx, time.monotonic())
+                next_idx += 1
+
+            # Sleep until something finishes or the nearest deadline passes.
+            now = time.monotonic()
+            deadlines = []
+            if record_timeout:
+                deadlines.append(min(s for _, s in running.values()) + record_timeout)
+            if batch_deadline:
+                deadlines.append(batch_deadline)
+            timeout = max(0.0, min(deadlines) - now) if deadlines else None
+            done, _ = _wait_futures(list(running), timeout=timeout,
+                                    return_when=FIRST_COMPLETED)
+
+            for future in done:
+                idx, _started = running.pop(future)
+                label = str(dois[idx]).strip()
                 try:
-                    # as_completed already handed us a finished future, so this
-                    # timeout only guards the pathological case; the real
-                    # per-record bound is enforced below on what is left over.
-                    r = future.result(timeout=0)
+                    r = future.result()
                 except Exception as e:
-                    print(f"❌ {doi_label} - worker error: {type(e).__name__}: {e}")
-                    _record_failure(doi_label, "worker_error", str(e)[:200])
-                    r = (doi_label, False, None, None) if track_source else (doi_label, False, None)
-                    # The worker raised before it could fill its slot, so the
-                    # stand-in record carries the exception instead.
-                    json_records[idx] = None
-                    _emit_record(idx, doi_label,
-                                 reasons=[f"worker error: {type(e).__name__}: {str(e)[:150]}"])
-                else:
-                    _emit_record(idx, doi_label)
-                ordered_results[idx] = r
-                if track_source and len(r) >= 4 and r[1] and r[2] and r[3] and r[3] != "existing":
-                    source_entries.append((r[2], r[3]))
-                completed += 1
-                if completed % SOURCE_TRACK_INTERVAL == 0 and track_source:
-                    to_add = source_entries[source_entries_written:]
-                    _write_source_tracking(to_add)
-                    source_entries_written = len(source_entries)
-                if completed % progress_interval == 0 or completed == total:
-                    success_so_far = sum(1 for r in ordered_results if r is not None and r[1])
-                    _print_rate_update(completed, total, success_so_far)
-                if batch_deadline and time.monotonic() > batch_deadline:
-                    print(f"\n⏰ batch timeout ({_format_elapsed(batch_timeout)}) reached "
-                          f"with {len(pending)} record(s) unfinished -- abandoning them")
-                    break
+                    _give_up(idx, "❌", f"worker error: {type(e).__name__}: {e}",
+                             "worker_error", str(e)[:200],
+                             f"worker error: {type(e).__name__}: {str(e)[:150]}")
+                    continue
+                _emit_record(idx, label)
+                _collect(idx, r)
 
-            # Anything still running is over budget by construction: give it the
-            # per-record grace it has not already used, then abandon it. Threads
-            # cannot be killed, so the daemon executor is simply left behind.
-            if pending:
-                for future in list(pending):
-                    idx = futures[future]
-                    doi_label = str(dois[idx]).strip()
-                    with _inflight_lock:
-                        entry = _inflight.get(idx)
-                    started = entry[1] if entry else time.monotonic()
-                    grace = (
-                        max(0.0, record_timeout - (time.monotonic() - started))
-                        if record_timeout else None
-                    )
-                    try:
-                        r = future.result(timeout=grace)
-                        ordered_results[idx] = r
-                        if track_source and len(r) >= 4 and r[1] and r[2] and r[3] and r[3] != "existing":
-                            source_entries.append((r[2], r[3]))
-                        _emit_record(idx, doi_label)
-                        continue
-                    except FuturesTimeout:
-                        waited = time.monotonic() - started
-                        print(f"⏰ {doi_label} - abandoned after "
-                              f"{_format_elapsed(waited)} (record timeout)")
-                        _record_failure(doi_label, "timeout",
-                                        f"exceeded {int(record_timeout)}s")
-                        json_reason = f"record timeout: exceeded {int(record_timeout)}s"
-                    except Exception as e:
-                        print(f"❌ {doi_label} - worker error: {type(e).__name__}: {e}")
-                        _record_failure(doi_label, "worker_error", str(e)[:200])
-                        json_reason = f"worker error: {type(e).__name__}: {str(e)[:150]}"
-                    ordered_results[idx] = (
-                        (doi_label, False, None, None) if track_source
-                        else (doi_label, False, None)
-                    )
-                    # The abandoned worker is still running and may yet fill its
-                    # slot. Emitted from here regardless, so the stream holds one
-                    # line per input row and holds it before the process exits.
-                    json_records[idx] = None
-                    _emit_record(idx, doi_label, reasons=[json_reason])
+            now = time.monotonic()
+            if record_timeout:
+                for future, (idx, started) in list(running.items()):
+                    if now - started >= record_timeout:
+                        del running[future]
+                        _give_up(idx, "⏰", f"abandoned after "
+                                 f"{_format_elapsed(now - started)} (record timeout)",
+                                 "timeout", f"exceeded {int(record_timeout)}s",
+                                 f"record timeout: exceeded {int(record_timeout)}s")
 
-            results = [
-                r if r is not None else (
-                    (str(d).strip(), False, None, None) if track_source
-                    else (str(d).strip(), False, None)
-                )
-                for r, d in zip(ordered_results, dois)
-            ]
-        finally:
-            _hb_stop.set()
-            # wait=False so a wedged worker cannot hold the process open; the
-            # pool's threads are daemons, so the interpreter can still exit.
-            try:
-                executor.shutdown(wait=False, cancel_futures=True)
-            except TypeError:      # cancel_futures is 3.9+
-                executor.shutdown(wait=False)
-            sys.stdout = _original_stdout
+            if batch_deadline and now >= batch_deadline and (running or next_idx < total):
+                print(f"\n⏰ batch timeout ({_format_elapsed(batch_timeout)}) reached "
+                      f"with {len(running) + total - next_idx} record(s) unfinished "
+                      f"-- abandoning them")
+                for future, (idx, started) in list(running.items()):
+                    del running[future]
+                    _give_up(idx, "⏰", f"abandoned after "
+                             f"{_format_elapsed(now - started)} (batch timeout)",
+                             "timeout", "batch timeout reached",
+                             "batch timeout: record still running")
+                while next_idx < total:
+                    _give_up(next_idx, "⏰", "not started (batch timeout)",
+                             "timeout", "batch timeout reached before it started",
+                             "batch timeout: record never started")
+                    next_idx += 1
+    finally:
+        _hb_stop.set()
+        sys.stdout = _original_stdout
+
+    results = [
+        r if r is not None else _failed_row(str(d).strip())
+        for r, d in zip(ordered_results, dois)
+    ]
 
     # Resolution results outlive this run: persisting them is what makes a
     # resumed batch cheap.
@@ -7575,14 +7517,14 @@ def _discard_typeahead() -> None:
         pass   # Windows, or a stdin with no terminal behind it
 
 
-def _ask_answer(question: str) -> str:
-    """The user's reply, lower-cased; "" for no reply, EOF or Ctrl+C."""
+def _ask_answer(question: str, on_abort=""):
+    """The user's reply, lower-cased; *on_abort* on EOF or Ctrl+C."""
     _discard_typeahead()
     try:
-        return input(question).strip().lower()
+        return _prompt.ask(question).lower()
     except (EOFError, KeyboardInterrupt):
         print()
-        return ""
+        return on_abort
 
 
 def _ask_yes(question: str) -> bool:
@@ -9178,7 +9120,6 @@ def _main(argv=None, json_out=None):
                     _record_source(source_out, "openalex_content")
             except Exception as exc:      # noqa: BLE001
                 print(f"   OpenAlex check failed ({type(exc).__name__}: {str(exc)[:200]}).")
-
 
         # No PDF, only the XML: give it a folder, its figures, and a rendering.
         xml_fallback = _is_xml_fallback(result, _tiered) and not args.no_xml_fallback_extras

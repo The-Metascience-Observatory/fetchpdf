@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
+from . import _prompt
 from .retrieval import institutional as inst
 
 #: Libraries with a known sign-in link. The OpenAthens redirector picks the
@@ -440,7 +441,7 @@ def open_tabs(browser: str, urls: List[str]) -> None:
 
 def _ask(prompt: str, default: str = "") -> str:
     try:
-        answer = input(prompt).strip()
+        answer = _prompt.ask(prompt)
     except EOFError:
         answer = ""
     return answer or default

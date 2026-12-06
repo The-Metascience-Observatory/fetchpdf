@@ -2481,7 +2481,8 @@ def test_make_subfolder_keeps_a_directory_that_has_anything_in_it(tmp_path, monk
 
 def test_make_subfolder_survives_a_record_that_raises(tmp_path, monkeypatch):
     """The prune runs in a finally, so a record that dies mid-download cleans up
-    on the way out instead of leaving its folder pinned by the exception."""
+    on the way out instead of leaving its folder pinned by the exception. The
+    batch records it as a worker error and carries on, sequential or not."""
     module = batch_module()
 
     def exploding_fetch(*a, **k):
@@ -2490,8 +2491,11 @@ def test_make_subfolder_survives_a_record_that_raises(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "resolve_identifier_to_doi", lambda d, **k: d)
     monkeypatch.setattr(module, "fetch_pdf", exploding_fetch)
 
-    with pytest.raises(RuntimeError):
-        run_batch(dois=["10.1234/x"], output_dir=str(tmp_path), make_subfolder=True)
+    results, text = run_batch(dois=["10.1234/x"], output_dir=str(tmp_path),
+                              make_subfolder=True)
+
+    assert [r[1] for r in results] == [False]
+    assert "worker error: RuntimeError: boom" in text
 
     assert not (tmp_path / "10.1234--x").exists(), \
         "a crashed record left an empty per-record directory behind"

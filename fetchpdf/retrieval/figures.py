@@ -629,6 +629,9 @@ def _is_elsevier(ids) -> bool:
 def _fetch_all(declared, mirror, urls, directory, manifest, ctx, http,
                max_file_bytes, headers=None) -> None:
     """One file at a time, through the shared limiter. Never in parallel."""
+    from .supplementary import _unique_name
+
+    written = set()
     for index, figure in enumerate(declared, start=1):
         record = dict(figure)
         record.pop("url", None)
@@ -656,7 +659,8 @@ def _fetch_all(declared, mirror, urls, directory, manifest, ctx, http,
             continue
 
         os.makedirs(directory, exist_ok=True)
-        filename = _filename_for(figure["href"], url, index)
+        filename = _unique_name(directory, _filename_for(figure["href"], url, index),
+                                index, written)
         destination = os.path.join(directory, filename)
         outcome = http.download(url, destination, max_bytes=max_file_bytes,
                                 headers=headers, polite=False)

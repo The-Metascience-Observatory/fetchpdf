@@ -32,6 +32,7 @@ from ..supplement_index import (
     EPMC_SUPPL,
     enumerate_figshare,
     enumerate_osf,
+    osf_id_from_doi,
     enumerate_zenodo,
     match_id,
 )
@@ -101,7 +102,7 @@ def fetch_zenodo_files(ids, ctx) -> Optional[Artifact]:
 
 
 def fetch_osf_files(ids, ctx) -> Optional[Artifact]:
-    osf_id = match_id(ids.doi, r"osf\.io/([a-z0-9]+)") or match_id(ids.doi, r"/([a-z0-9]{5})$")
+    osf_id = osf_id_from_doi(ids.doi)
     if not osf_id:
         return None
     return _bundle(ctx, _structured_only(enumerate_osf(ids, ctx)), ids,

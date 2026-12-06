@@ -675,17 +675,75 @@ def _main_content(tree):
     return tree
 
 
-def _walk_html(element, parts: List[str], result: Conversion) -> None:
+#: Elements that sit inside a line of prose rather than starting a block.
+#: Their text belongs to the paragraph around them.
+_HTML_INLINE_TAGS = frozenset({
+    "a", "abbr", "b", "bdi", "bdo", "br", "cite", "code", "data", "dfn", "em",
+    "font", "i", "kbd", "label", "mark", "q", "s", "samp", "small", "span",
+    "strong", "sub", "sup", "time", "u", "var", "wbr",
+})
+
+_HTML_SKIPPED_TAGS = frozenset({"script", "style", "noscript", "template"})
+
+
+def _html_inline_text(element) -> str:
+    """An element's text as one line, without comments, scripts or styles.
+
+    Joined without separators, as the page renders it ("<i>x</i>y" is "xy");
+    a <br> becomes the space it displays as.
+    """
+    parts = [element.text or ""]
     for child in element:
+        if isinstance(child.tag, str):
+            tag = localname(child.tag)
+            if tag == "br":
+                parts.append(" ")
+            elif tag not in _HTML_SKIPPED_TAGS:
+                parts.append(_html_inline_text(child))
+        parts.append(child.tail or "")
+    return "".join(parts)
+
+
+def _walk_html(element, parts: List[str], result: Conversion) -> None:
+    """Emit element's content as markdown blocks.
+
+    Prose is not only in <p>: a <div> often holds text directly, broken up by
+    <b>, <a> or <sup>. That text -- the element's own .text, inline children,
+    and the .tail after every child -- is gathered into a paragraph and flushed
+    whenever a block element starts. Comments are not text and are skipped.
+    """
+    pending = [element.text or ""]
+
+    def flush():
+        text = _clean("".join(pending))
+        pending.clear()
+        if text:
+            parts.append(text + "\n")
+
+    for child in element:
+        if not isinstance(child.tag, str):          # comment or PI
+            pending.append(child.tail or "")
+            continue
         tag = localname(child.tag)
 
+        if tag in _HTML_SKIPPED_TAGS:
+            pending.append(child.tail or "")
+            continue
+
+        if tag in _HTML_INLINE_TAGS:
+            pending.append(" " if tag == "br" else _html_inline_text(child))
+            pending.append(child.tail or "")
+            continue
+
+        flush()
+
         if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            text = _clean(" ".join(child.itertext()))
+            text = _clean(_html_inline_text(child))
             if text:
                 parts.append("\n{} {}\n".format("#" * int(tag[1]), text))
 
         elif tag == "p":
-            text = _clean(" ".join(child.itertext()))
+            text = _clean(_html_inline_text(child))
             if text:
                 parts.append(text + "\n")
 
@@ -694,8 +752,8 @@ def _walk_html(element, parts: List[str], result: Conversion) -> None:
 
         elif tag in ("ul", "ol"):
             for item in child:
-                if localname(item.tag) == "li":
-                    text = _clean(" ".join(item.itertext()))
+                if isinstance(item.tag, str) and localname(item.tag) == "li":
+                    text = _clean(_html_inline_text(item))
                     if text:
                         parts.append(f"- {text}")
             parts.append("")
@@ -709,16 +767,12 @@ def _walk_html(element, parts: List[str], result: Conversion) -> None:
                 f"{f' (source: `{src}`)' if src else ''}\n"
             )
 
-        elif tag in ("script", "style"):
-            continue
-
         else:
-            if len(child):
-                _walk_html(child, parts, result)
-            else:
-                text = _clean(child.text or "")
-                if text:
-                    parts.append(text + "\n")
+            _walk_html(child, parts, result)
+
+        pending.append(child.tail or "")
+
+    flush()
 
 
 def _html_table_block(table, result: Conversion) -> str:

@@ -24,8 +24,17 @@ _GZIP_MAGIC = b"\x1f\x8b"
 _ZIP_MAGIC = b"PK\x03\x04"
 _BZIP2_MAGIC = b"BZh"
 
-_HTML_RE = re.compile(rb"^\s*(?:<!doctype\s+html|<html\b)", re.IGNORECASE)
-_XML_DECL_RE = re.compile(rb"^\s*(?:<\?xml|<!doctype\s+(?!html))", re.IGNORECASE)
+_UTF8_BOM = b"\xef\xbb\xbf"
+
+#: What may precede a document's first element: whitespace, the XML
+#: declaration or another processing instruction, and comments.
+_PROLOGUE_RE = re.compile(rb"\A(?:\s+|<\?.*?\?>|<!--.*?-->)+", re.DOTALL)
+
+#: An HTML document's first element. XHTML is still HTML (its doctype names
+#: html, its root is <html>), and HTML5 lets a page omit <html> and open on
+#: <head>, <meta> or <body>.
+_HTML_RE = re.compile(rb"(?:<!doctype\s+html|<html\b|<head\b|<meta\b|<body\b)",
+                      re.IGNORECASE)
 
 #: Root/marker elements that mean "structured full text", not merely "is XML".
 _STRUCTURED_MARKERS = (
@@ -52,6 +61,26 @@ _TABLE_RE = re.compile(rb"<table[\s>]", re.IGNORECASE)
 _DELIMITED_RE = re.compile(r"^[^\n]*[,\t;][^\n]*(?:\n[^\n]*[,\t;][^\n]*){2,}")
 
 
+def _first_markup(content: bytes) -> bytes:
+    """The start of the document from its first element or doctype on.
+
+    A byte-order mark, an XML declaration and comments say nothing about what
+    the document is. Sniffing past them is what keeps an XHTML page (which
+    opens with <?xml) or an HTML page that opens with a comment out of the XML
+    branch, where a stray <article would pass it off as JATS.
+    """
+    head = content[:4096]
+    if head.startswith(_UTF8_BOM):
+        head = head[len(_UTF8_BOM):]
+    match = _PROLOGUE_RE.match(head)
+    return head[match.end():] if match else head
+
+
+def looks_like_html(content: bytes) -> bool:
+    """True when these bytes are an HTML (or XHTML) document."""
+    return bool(content) and bool(_HTML_RE.match(_first_markup(content)))
+
+
 def classify(content: bytes, declared: Optional[Tier] = None) -> Tier:
     """The tier these bytes actually are."""
     if not content:
@@ -68,10 +97,11 @@ def classify(content: bytes, declared: Optional[Tier] = None) -> Tier:
         # zip covers supplement bundles and the OOXML formats (.xlsx/.docx).
         return Tier.T4_SUPPLEMENT
 
-    if _HTML_RE.match(head):
+    markup = _first_markup(content)
+    if _HTML_RE.match(markup):
         return Tier.T2_HTML if _TABLE_RE.search(content) else Tier.T7_LANDING
 
-    if _XML_DECL_RE.match(head) or head.lstrip().startswith(b"<"):
+    if markup.startswith(b"<"):
         window = content[:262144]
         if any(marker in window for marker in _STRUCTURED_MARKERS):
             flattened = any(m in window for m in _FLATTENED_MARKERS)
@@ -83,7 +113,7 @@ def classify(content: bytes, declared: Optional[Tier] = None) -> Tier:
         # an OAI wrapper, an RSS feed.
         return Tier.T7_LANDING
 
-    text = content[:65536].decode("utf-8", errors="replace")
+    text = content[:65536].decode("utf-8", errors="replace").lstrip("\ufeff")
     if _DELIMITED_RE.match(text):
         return Tier.T4_SUPPLEMENT if declared == Tier.T4_SUPPLEMENT else Tier.T6_PLAINTEXT
 
@@ -103,8 +133,8 @@ def describe(content: bytes) -> str:
         return "gzip"
     if head.startswith(_ZIP_MAGIC):
         return "zip"
-    if _HTML_RE.match(head):
+    if looks_like_html(content):
         return "HTML"
-    if head.lstrip().startswith(b"<"):
+    if _first_markup(content).startswith(b"<"):
         return "XML"
     return "text"

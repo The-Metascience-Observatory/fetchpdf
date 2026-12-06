@@ -925,6 +925,7 @@ class TestCoreHitTitleFilter:
         monkeypatch.setattr(fpd, "try_landing_page_pdf_fallback", lambda *a, **k: False)
         fetched = []
         monkeypatch.setattr(fpd, "try_download", lambda url, path, verbose=False: fetched.append(url) or True)
+        monkeypatch.setattr(fpd, "_accept_downloaded_pdf", lambda *a, **k: True)
         return fetched
 
     def test_a_core_hit_whose_title_is_not_the_articles_is_skipped(self, monkeypatch):
