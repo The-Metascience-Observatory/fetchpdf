@@ -178,17 +178,18 @@ def test_offer_states_count_cost_and_credit_then_downloads(
     assert "2 papers are available through OpenAlex's full-text API" in out
     assert "it will cost $0.02" in out
     assert "Your API key has $0.98 credit available" in out
-    assert asked == ["   Would you like to download those papers? [y/N]: "]
+    assert asked == ["   Would you like to download those papers? [y/N] (or enter a custom number): "]
     assert sorted(got) == ["10.1038/a", "10.1038/c"]
     assert (tmp_path / "10.1038_a.pdf").read_bytes() == PDF
     assert "secret-key" not in out
 
 
-def test_declining_downloads_nothing(fake_oac, monkeypatch, tmp_path):
+def test_declining_downloads_nothing(fake_oac, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(fp, "_stdio_is_interactive", lambda: True)
     _answer(monkeypatch, "n")
     assert fp._offer_openalex_content(["10.1038/a"], lambda d: str(tmp_path / "a.pdf")) == []
     assert fake_oac["downloads"] == []
+    assert "Nothing was downloaded from OpenAlex." in capsys.readouterr().out
 
 
 def test_non_interactive_reports_but_never_buys(fake_oac, monkeypatch, tmp_path, capsys):
@@ -207,7 +208,7 @@ def test_short_credit_offers_only_what_it_covers(fake_oac, monkeypatch, tmp_path
     failed = [f"10.1038/{i}" for i in range(5)]
     got = fp._offer_openalex_content(failed, lambda d: str(tmp_path / (d.replace("/", "_") + ".pdf")))
     assert "That covers 2 of the 5." in capsys.readouterr().out
-    assert asked == ["   Would you like to download 2 of them, for $0.02? [y/N]: "]
+    assert asked == ["   Would you like to download 2 of them, for $0.02? [y/N] (or enter a custom number): "]
     assert got == ["10.1038/0", "10.1038/1"]
 
 
@@ -243,3 +244,108 @@ def test_record_save_path_matches_the_batch_layout(tmp_path):
     stem = fp.doi_to_safe_filename("10.1038/nature12373")
     assert flat == str(tmp_path / f"{stem}.pdf")
     assert nested == str(tmp_path / stem / f"{stem}.pdf")
+
+
+def test_ask_yes_drops_keys_typed_before_the_question(monkeypatch):
+    """An Enter left over from the cookie sign-in must not answer "N"."""
+    import sys
+    import termios
+
+    class TTY:
+        def isatty(self):
+            return True
+
+        def fileno(self):
+            return 0
+
+        def readline(self):
+            return "y\n"
+    flushed = []
+    monkeypatch.setattr(sys, "stdin", TTY())
+    monkeypatch.setattr(termios, "tcflush", lambda fd, q: flushed.append((fd, q)))
+    monkeypatch.setattr("builtins.input", lambda q: "y")
+    assert fp._ask_yes("Download? [y/N]: ") is True
+    assert flushed == [(0, termios.TCIFLUSH)]
+
+
+def test_ask_yes_skips_the_flush_off_a_terminal(monkeypatch):
+    import termios
+    monkeypatch.setattr(termios, "tcflush", lambda *a: pytest.fail("flushed a pipe"))
+    _answer(monkeypatch, "n")
+    assert fp._ask_yes("Download? [y/N]: ") is False
+
+
+# ---------------------------------------------------------- --skip-to-openalex
+
+def _no_retrieval(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("retrieval ran")
+    monkeypatch.setattr(fp, "batch_fetch_pdfs", boom)
+    monkeypatch.setattr(fp, "fetch_pdf", boom)
+
+
+def test_skip_to_openalex_skips_retrieval_and_pdfs_on_disk(
+        fake_oac, monkeypatch, tmp_path, capsys):
+    _no_retrieval(monkeypatch)
+    monkeypatch.setattr(fp, "_stdio_is_interactive", lambda: True)
+    _answer(monkeypatch, "y")
+    have = tmp_path / f"{fp.doi_to_safe_filename('10.1038/have')}.pdf"
+    have.write_bytes(PDF)
+    code = fp._main(["10.1038/have,10.1038/new,10.1016/other",
+                     "--skip-to-openalex", "-o", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "checking OpenAlex for 2 record(s) without a PDF (1 already have a PDF here)" in out
+    assert "1 paper is available" in out
+    assert fake_oac["downloads"] == ["10.1038/new"]
+    assert (tmp_path / f"{fp.doi_to_safe_filename('10.1038/new')}.pdf").exists()
+
+
+def test_skip_to_openalex_without_a_terminal_only_counts(fake_oac, monkeypatch, tmp_path, capsys):
+    _no_retrieval(monkeypatch)
+    monkeypatch.setattr(fp, "_stdio_is_interactive", lambda: False)
+    csv_path = tmp_path / "in.csv"
+    csv_path.write_text("DOI\n10.1038/a\n10.1038/b\n10.1016/c\n")
+    assert fp._main([str(csv_path), "--skip-to-openalex", "-o", str(tmp_path / "out")]) == 0
+    out = capsys.readouterr().out
+    assert "2 papers are available" in out and "no terminal to ask" in out
+    assert fake_oac["downloads"] == []
+
+
+def test_skip_to_openalex_says_when_none_are_available(fake_oac, monkeypatch, tmp_path, capsys):
+    _no_retrieval(monkeypatch)
+    assert fp._main(["10.1016/c", "--skip-to-openalex", "-o", str(tmp_path)]) == 0
+    assert "None of the 1 are available" in capsys.readouterr().out
+
+
+def test_skip_to_openalex_refuses_non_pdf_modes(capsys):
+    with pytest.raises(SystemExit):
+        fp._main(["10.1038/a", "--skip-to-openalex", "--abstract-only"])
+    assert "cannot be combined with --abstract-only" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("reply, expect", [("3", 3), ("0", 0), ("", 0), ("n", 0),
+                                           ("y", 5), ("YES", 5), ("9", 5), ("two", 0)])
+def test_how_many(reply, expect):
+    assert fp._how_many(reply.lower(), 5) == expect
+
+
+def test_a_custom_number_downloads_only_that_many(fake_oac, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(fp, "_stdio_is_interactive", lambda: True)
+    fake_oac["bal"] = oac.Balance(0.98, 0, 0.01)
+    _answer(monkeypatch, "2")
+    failed = [f"10.1038/{i}" for i in range(4)]
+    got = fp._offer_openalex_content(failed, lambda d: str(tmp_path / (d.replace("/", "_") + ".pdf")))
+    assert got == ["10.1038/0", "10.1038/1"]
+    assert fake_oac["downloads"] == ["10.1038/0", "10.1038/1"]
+    assert "Downloading the first 2, for $0.02." in capsys.readouterr().out
+
+
+def test_a_number_above_the_credit_is_capped(fake_oac, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(fp, "_stdio_is_interactive", lambda: True)
+    fake_oac["bal"] = oac.Balance(0.03, 0, 0.01)
+    _answer(monkeypatch, "50")
+    failed = [f"10.1038/{i}" for i in range(10)]
+    got = fp._offer_openalex_content(failed, lambda d: str(tmp_path / (d.replace("/", "_") + ".pdf")))
+    assert len(got) == 3
+    assert "50 is more than the 3 on offer; downloading 3." in capsys.readouterr().out

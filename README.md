@@ -130,6 +130,15 @@ the same identity check as every other source, and recovered papers leave
 nothing; `--cookies-only`, `--abstract-only` and the XML-only modes skip it.
 Without `OPENALEXAPIKEY` the run only says how many are available.
 
+To go straight to that question without running retrieval at all, pass
+`--skip-to-openalex`. It leaves out records that already have a PDF in the
+output directory, so nothing is bought twice. Without a terminal it only
+reports the count, which makes it a cheap way to check:
+
+```bash
+fetchpdf failed_dois.csv --doi-column doi -o ./pdfs --skip-to-openalex
+```
+
 **What the keys change** (the rates are fetchpdf's own per-host throttles, set in
 [`ladder.json`](fetchpdf/retrieval/ladder.json)):
 

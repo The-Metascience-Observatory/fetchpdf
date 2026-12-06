@@ -7556,12 +7556,54 @@ def _cookie_offer_applies(args) -> bool:
     return not (args.abstract_only or args.xml_only or args.xml_html_only)
 
 
-def _ask_yes(question: str) -> bool:
+def _discard_typeahead() -> None:
+    """Drop keys typed before a question appeared.
+
+    The end-of-run questions come after a long run, often after the cookie
+    sign-in's "Press Enter" steps. An Enter pressed during that time sits in
+    the terminal's input queue -- echoed when typed, not when read -- so the
+    next question read it at once as an empty answer: it showed no reply and
+    the run went on as if "N" had been chosen.
+    """
+    import sys
     try:
-        return input(question).strip().lower() in ("y", "yes")
+        if not (sys.stdin and sys.stdin.isatty()):
+            return
+        import termios
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except (ImportError, AttributeError, ValueError, OSError):
+        pass   # Windows, or a stdin with no terminal behind it
+
+
+def _ask_answer(question: str) -> str:
+    """The user's reply, lower-cased; "" for no reply, EOF or Ctrl+C."""
+    _discard_typeahead()
+    try:
+        return input(question).strip().lower()
     except (EOFError, KeyboardInterrupt):
         print()
-        return False
+        return ""
+
+
+def _ask_yes(question: str) -> bool:
+    return _ask_answer(question) in ("y", "yes")
+
+
+def _how_many(answer: str, most: int):
+    """A y/N-or-number reply as a count of papers: y = *most*, N/other = 0.
+
+    A number above *most* is capped there (and said so), since *most* is all
+    there is, or all the credit covers.
+    """
+    answer = answer.strip()
+    if answer in ("y", "yes"):
+        return most
+    if answer.isdigit():
+        count = int(answer)
+        if count > most:
+            print(f"   {count} is more than the {most} on offer; downloading {most}.")
+        return min(count, most)
+    return 0
 
 
 def _import_cookies(cfg, publishers) -> bool:
@@ -7733,7 +7775,7 @@ def _duration(seconds) -> str:
     return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m"
 
 
-def _offer_openalex_content(failed, save_path_for, verbose=False):
+def _offer_openalex_content(failed, save_path_for, verbose=False, announce_none=False):
     """End of run: offer to buy the failed papers' PDFs from OpenAlex.
 
     Asks OpenAlex which of *failed* it holds a PDF of (one list call per 50
@@ -7755,13 +7797,16 @@ def _offer_openalex_content(failed, save_path_for, verbose=False):
     key = oac.api_key()
     available = oac.find_available([doi for _, doi in by_doi.values()], key=key)
     if not available:
+        if announce_none:
+            print(f"\n📚 None of the {len(by_doi)} are available through OpenAlex's "
+                  f"full-text API.")
         return []
     n = len(available)
     noun = "paper is" if n == 1 else "papers are"
 
     print()
     if not key:
-        print(f"📚 {n} of the failed {noun} available through OpenAlex's full-text API "
+        print(f"📚 {n} {noun} available through OpenAlex's full-text API "
               f"(about {oac.money(n * oac.DEFAULT_PDF_PRICE_USD)}).")
         print("   Downloading them needs an OpenAlex API key: set OPENALEXAPIKEY in "
               ".env.local (a free key includes $1 of downloads a day).")
@@ -7787,19 +7832,24 @@ def _offer_openalex_content(failed, save_path_for, verbose=False):
         print("   That is not enough for any of them; nothing was downloaded.")
         return []
     if not _stdio_is_interactive():
-        print("   Not downloaded: this run has no terminal to ask. Re-run the failures "
-              "(failed_dois.csv has a doi column) in a terminal to be asked.")
+        print("   Not downloaded: this run has no terminal to ask. Run "
+              "`fetchpdf <input> --skip-to-openalex` in a terminal to be asked.")
         return []
     items = list(available.values())
+    custom = " (or enter a custom number)"
     if can < n:
         print(f"   That covers {can} of the {n}.")
         question = (f"   Would you like to download {can} of them, for "
-                    f"{oac.money(can * price)}? [y/N]: ")
-        items = items[:can]
+                    f"{oac.money(can * price)}? [y/N]{custom}: ")
     else:
-        question = "   Would you like to download those papers? [y/N]: "
-    if not _ask_yes(question):
+        question = f"   Would you like to download those papers? [y/N]{custom}: "
+    count = _how_many(_ask_answer(question), can)
+    if not count:
+        print("   Nothing was downloaded from OpenAlex.")
         return []
+    items = items[:count]
+    if count < can:
+        print(f"   Downloading the first {count}, for {oac.money(count * price)}.")
 
     idents = {it.doi.lower(): by_doi[it.doi.lower()][0] for it in items}
 
@@ -7827,6 +7877,51 @@ def _offer_openalex_content(failed, save_path_for, verbose=False):
         spent = f"; spent {oac.money(max(0.0, bal.available_usd - after.available_usd))}"
     print(f"📚 OpenAlex: downloaded {len(kept)} of {len(items)}{spent}.")
     return [idents[it.doi.lower()] for it in kept]
+
+
+def _skip_to_openalex(identifiers, args, single_output=None):
+    """--skip-to-openalex: no retrieval at all, only the OpenAlex offer.
+
+    Records that already have a PDF in the output directory are left out, so
+    nothing is bought twice. *single_output* is a single DOI's explicit output
+    path. Returns the exit code: 0 unless nothing could even be asked.
+    """
+    todo, on_disk, no_doi = [], 0, 0
+    paths = {}
+    for ident in identifiers:
+        raw = str(ident).strip()
+        if not raw:
+            continue
+        doi = resolve_identifier_to_doi(raw, verbose=args.verbose)
+        if not doi:
+            no_doi += 1
+            continue
+        path = single_output or _record_save_path(doi, args.output_dir, args.make_subfolder)
+        if _starts_with_pdf_magic(path):
+            on_disk += 1
+            continue
+        if doi.lower() not in paths:
+            paths[doi.lower()] = path
+            todo.append(doi)
+    notes = []
+    if on_disk:
+        notes.append(f"{on_disk} already have a PDF here")
+    if no_doi:
+        notes.append(f"{no_doi} have no DOI")
+    print(f"⏭️  --skip-to-openalex: no retrieval; checking OpenAlex for "
+          f"{len(todo)} record(s) without a PDF" + (f" ({'; '.join(notes)})" if notes else "")
+          + ".")
+    if not todo:
+        return 0
+    try:
+        recovered = _offer_openalex_content(
+            todo, lambda doi: paths[doi.lower()], verbose=args.verbose, announce_none=True)
+    except Exception as exc:      # noqa: BLE001
+        print(f"   OpenAlex check failed ({type(exc).__name__}: {str(exc)[:200]}).")
+        return 1
+    if recovered and not single_output:
+        _drop_from_failed_csv(args.output_dir, recovered)
+    return 0
 
 
 def _openalex_after_batch(failed, args):
@@ -8601,6 +8696,13 @@ def _main(argv=None, json_out=None):
              "open-access chain already failed on an earlier run.",
     )
     parser.add_argument(
+        "--skip-to-openalex", action="store_true",
+        help="Skip retrieval entirely: check which of the input DOIs without a PDF "
+             "in the output directory OpenAlex's paid full-text API has, show the "
+             "cost and your OPENALEXAPIKEY credit, and ask before downloading "
+             "($0.01 per PDF). Without a terminal it only reports the count.",
+    )
+    parser.add_argument(
         "--cookies-max", type=int, default=None, metavar="N",
         help="Most PDFs fetched through institutional access in this run "
              "(default 5000).",
@@ -8655,6 +8757,15 @@ def _main(argv=None, json_out=None):
         _institutional.use_cookies_file(args.cookies_file)
     if args.cookies_max:
         _institutional.set_max_downloads(args.cookies_max)
+    if args.skip_to_openalex:
+        clash = [flag for flag, on in (
+            ("--cookies-only", args.cookies_only),
+            ("--abstract-only", args.abstract_only),
+            ("--xml-only", args.xml_only),
+            ("--xml-html-only", args.xml_html_only)) if on]
+        if clash:
+            parser.error(f"--skip-to-openalex fetches PDFs only; it cannot be "
+                         f"combined with {', '.join(clash)}")
     if args.cookies_only:
         if args.no_cookies or not _institutional.active_cookies_file():
             print("❌ --cookies-only: institutional access is not set up. Run "
@@ -8852,6 +8963,9 @@ def _main(argv=None, json_out=None):
         print(f"⚙️  Workers: {args.workers}")
         print("-" * 60)
 
+        if args.skip_to_openalex:
+            return _skip_to_openalex(dois, args)
+
         if prompt_on_existing(dois, args) == ON_EXISTING_ABORT:
             print("Aborted; nothing downloaded.")
             return 0
@@ -8907,6 +9021,9 @@ def _main(argv=None, json_out=None):
         # cannot name their folders and will report nothing to skip. Called
         # anyway: a --pmid-csv row may already be a DOI, and the guards make
         # a zero count a silent no-op.
+        if args.skip_to_openalex:
+            return _skip_to_openalex(identifiers, args)
+
         if prompt_on_existing(identifiers, args) == ON_EXISTING_ABORT:
             print("Aborted; nothing downloaded.")
             return 0
@@ -8939,6 +9056,8 @@ def _main(argv=None, json_out=None):
 
     # Single DOI mode
     elif args.doi:
+        if args.skip_to_openalex:
+            return _skip_to_openalex([args.doi], args, single_output=args.output)
         if json_out is not None:
             # Lets main() still answer with one `failed` object if this record
             # dies before it reaches its own emit.
