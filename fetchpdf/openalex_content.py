@@ -3,9 +3,10 @@ they would cost, what the key can spend, and the download itself.
 
 Checked against the live API on 2026-12-05:
 
-* ``GET api.openalex.org/works?filter=doi:a|b|c&select=id,doi,has_content``
-  answers up to 100 DOIs in one list call ($0.0001). ``has_content.pdf`` says
-  whether OpenAlex holds a PDF copy.
+* ``GET api.openalex.org/works?filter=doi:a|b|c&select=id,doi,has_content,
+  primary_location`` answers up to 100 DOIs in one list call ($0.0001).
+  ``has_content.pdf`` says whether OpenAlex holds a PDF copy, and
+  ``primary_location.source.display_name`` names the journal.
 * ``GET api.openalex.org/rate-limit?api_key=KEY`` is free and reports
   ``daily_remaining_usd`` (the free $1/day allowance, reset at midnight UTC),
   ``prepaid_remaining_usd`` and ``endpoint_costs_usd.content`` -- the price of
@@ -63,6 +64,7 @@ class Balance:
 class Available:
     doi: str            # as asked, not as OpenAlex spells it
     work_id: str        # "W2159974629"
+    journal: str = ""   # the primary location's source name, "" when OpenAlex has none
 
     @property
     def pdf_url(self) -> str:
@@ -103,7 +105,7 @@ def find_available(dois: Iterable[str], key: Optional[str] = None,
         chunk = keys[i:i + BATCH]
         params = {
             "filter": "doi:" + "|".join(chunk),
-            "select": "id,doi,has_content",
+            "select": "id,doi,has_content,primary_location",
             "per_page": 100,
         }
         if key:
@@ -123,7 +125,9 @@ def find_available(dois: Iterable[str], key: Optional[str] = None,
                 continue
             work_id = (work.get("id") or "").rstrip("/").rsplit("/", 1)[-1]
             if work_id.startswith("W"):
-                found[doi] = Available(doi=wanted[doi], work_id=work_id)
+                source = (work.get("primary_location") or {}).get("source") or {}
+                found[doi] = Available(doi=wanted[doi], work_id=work_id,
+                                       journal=(source.get("display_name") or "").strip())
     # In the order asked, so the prompt and the downloads follow the run.
     return {wanted[d]: found[d] for d in keys if d in found}
 
@@ -286,3 +290,36 @@ def download_many(items: List[Available], save_path_for: Callable[[str], str],
         list(pool.map(one, items))
     order = {id(it): i for i, it in enumerate(items)}
     return sorted(kept, key=lambda it: order[id(it)])
+
+
+NO_JOURNAL = "(no journal listed)"
+
+
+def by_journal(items: List[Available]) -> List[tuple]:
+    """[(journal, count)], most papers first, then by name."""
+    counts: Dict[str, int] = {}
+    for it in items:
+        name = it.journal or NO_JOURNAL
+        counts[name] = counts.get(name, 0) + 1
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+
+
+def parse_selection(text: str, size: int) -> Optional[List[int]]:
+    """"1,3,5-7" -> [0, 2, 4, 5, 6] (0-based, in order, no repeats).
+
+    None when any part is not a number or range within 1..*size*.
+    """
+    chosen: List[int] = []
+    for part in text.replace(" ", ",").split(","):
+        if not part:
+            continue
+        lo, sep, hi = part.partition("-")
+        if not lo.isdigit() or (sep and not hi.isdigit()):
+            return None
+        first, last = int(lo), int(hi) if sep else int(lo)
+        if not (1 <= first <= last <= size):
+            return None
+        for i in range(first - 1, last):
+            if i not in chosen:
+                chosen.append(i)
+    return chosen or None

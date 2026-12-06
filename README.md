@@ -122,6 +122,11 @@ list call per 50 DOIs, $0.0001 each) and, in a terminal, asks before buying:
    Would you like to download those papers? [y/N]:
 ```
 
+Answer `y` to buy them all, or a number to buy only that many. After a number,
+the papers on offer are listed by journal with their counts (the 30 largest
+first; `more` lists the rest), and you pick which journals to take them from,
+e.g. `1,3,5-7`, or press Enter for any. `q` or Ctrl+C there buys nothing.
+
 The credit is the key's free daily allowance ($1/day, reset at midnight UTC)
 plus any prepaid balance, read from OpenAlex's free `/rate-limit` endpoint. When
 it covers only some of the papers, only those are offered. Each PDF goes through

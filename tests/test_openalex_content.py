@@ -41,7 +41,8 @@ class Session:
 def _works(*entries):
     return Resp(payload={"results": [
         {"id": f"https://openalex.org/{wid}", "doi": f"https://doi.org/{doi}",
-         "has_content": {"pdf": pdf, "grobid_xml": pdf}}
+         "has_content": {"pdf": pdf, "grobid_xml": pdf},
+         "primary_location": {"source": {"display_name": f"Journal {wid}"}}}
         for doi, wid, pdf in entries]})
 
 
@@ -60,8 +61,10 @@ def test_find_available_keeps_only_pdfs_in_asked_order_and_spelling():
         key="k", session=s)
     assert list(got) == ["10.1001/JAMA.2020.1585", "10.1038/nature12373"]
     assert got["10.1038/nature12373"].pdf_url == "https://content.openalex.org/works/W1.pdf"
+    assert got["10.1038/nature12373"].journal == "Journal W1"
     (url, params), = s.calls
     assert params["filter"].startswith("doi:") and params["api_key"] == "k"
+    assert "primary_location" in params["select"]
     assert "12345678" not in params["filter"]
 
 
@@ -338,7 +341,7 @@ def test_a_custom_number_downloads_only_that_many(fake_oac, monkeypatch, tmp_pat
     got = fp._offer_openalex_content(failed, lambda d: str(tmp_path / (d.replace("/", "_") + ".pdf")))
     assert got == ["10.1038/0", "10.1038/1"]
     assert fake_oac["downloads"] == ["10.1038/0", "10.1038/1"]
-    assert "Downloading the first 2, for $0.02." in capsys.readouterr().out
+    assert "Downloading 2, for $0.02." in capsys.readouterr().out
 
 
 def test_a_number_above_the_credit_is_capped(fake_oac, monkeypatch, tmp_path, capsys):
@@ -349,3 +352,96 @@ def test_a_number_above_the_credit_is_capped(fake_oac, monkeypatch, tmp_path, ca
     got = fp._offer_openalex_content(failed, lambda d: str(tmp_path / (d.replace("/", "_") + ".pdf")))
     assert len(got) == 3
     assert "50 is more than the 3 on offer; downloading 3." in capsys.readouterr().out
+
+
+
+# ------------------------------------------------------------ journal picker
+
+def test_by_journal_and_parse_selection():
+    items = [oac.Available("a", "W1", "Cell"), oac.Available("b", "W2", "Nature"),
+             oac.Available("c", "W3", "Nature"), oac.Available("d", "W4", "")]
+    assert oac.by_journal(items) == [("Nature", 2), (oac.NO_JOURNAL, 1), ("Cell", 1)]
+    assert oac.parse_selection("1,3,5-7", 7) == [0, 2, 4, 5, 6]
+    assert oac.parse_selection("2 1 2", 3) == [1, 0]
+    for bad in ("0", "8", "x", "3-1", "1-", ""):
+        assert oac.parse_selection(bad, 7) is None
+
+
+@pytest.fixture
+def journals(fake_oac, monkeypatch):
+    """10.1038/0-5: Nature x3, Cell x2, Lancet x1 -- in that run order mixed."""
+    names = ["Nature", "Cell", "Nature", "Lancet", "Cell", "Nature"]
+    monkeypatch.setattr(oac, "find_available", lambda dois, key=None: {
+        d: oac.Available(d, f"W{i}", names[i]) for i, d in enumerate(dois)})
+    monkeypatch.setattr(fp, "_stdio_is_interactive", lambda: True)
+    return [f"10.1038/{i}" for i in range(6)]
+
+
+def _replies(monkeypatch, *replies):
+    queue, asked = list(replies), []
+
+    def fake(prompt):
+        asked.append(prompt)
+        reply = queue.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+    monkeypatch.setattr("builtins.input", fake)
+    return asked
+
+
+def _offer(failed, tmp_path):
+    return fp._offer_openalex_content(
+        failed, lambda d: str(tmp_path / (d.replace("/", "_") + ".pdf")))
+
+
+def test_a_number_then_journals_takes_from_those_only(journals, monkeypatch, tmp_path, capsys):
+    asked = _replies(monkeypatch, "2", "2,3")      # Cell and Lancet
+    got = _offer(journals, tmp_path)
+    out = capsys.readouterr().out
+    assert "1. Nature  (3)" in out and "2. Cell  (2)" in out and "3. Lancet  (1)" in out
+    assert "Take the 2 from which journals?" in asked[1]
+    assert got == ["10.1038/1", "10.1038/3"]           # run order, Cell + Lancet
+
+
+def test_enter_at_the_journal_question_takes_any(journals, monkeypatch, tmp_path):
+    _replies(monkeypatch, "3", "")
+    assert _offer(journals, tmp_path) == ["10.1038/0", "10.1038/1", "10.1038/2"]
+
+
+def test_too_few_in_the_chosen_journals_takes_them_all(journals, monkeypatch, tmp_path, capsys):
+    _replies(monkeypatch, "4", "3")                 # Lancet has 1
+    assert _offer(journals, tmp_path) == ["10.1038/3"]
+    assert "fewer than 4; taking all 1" in capsys.readouterr().out
+
+
+def test_bad_selection_is_asked_again(journals, monkeypatch, tmp_path, capsys):
+    asked = _replies(monkeypatch, "1", "9", "1")
+    assert _offer(journals, tmp_path) == ["10.1038/0"]
+    assert "between 1 and 3" in capsys.readouterr().out and len(asked) == 3
+
+
+@pytest.mark.parametrize("abort", [KeyboardInterrupt(), EOFError(), "q"])
+def test_backing_out_of_the_journal_question_buys_nothing(
+        journals, fake_oac, monkeypatch, tmp_path, abort):
+    _replies(monkeypatch, "2", abort)
+    assert _offer(journals, tmp_path) == []
+    assert fake_oac["downloads"] == []
+
+
+def test_y_skips_the_journal_question(journals, monkeypatch, tmp_path):
+    asked = _replies(monkeypatch, "y")
+    assert len(_offer(journals, tmp_path)) == 6 and len(asked) == 1
+
+
+def test_long_journal_lists_are_cut_and_more_shows_the_rest(fake_oac, monkeypatch, tmp_path, capsys):
+    n = fp._JOURNALS_SHOWN + 5
+    monkeypatch.setattr(oac, "find_available", lambda dois, key=None: {
+        d: oac.Available(d, f"W{i}", f"J{i:03d}") for i, d in enumerate(dois)})
+    monkeypatch.setattr(fp, "_stdio_is_interactive", lambda: True)
+    _replies(monkeypatch, "1", "more", str(n))
+    got = _offer([f"10.1/{i}" for i in range(n)], tmp_path)
+    out = capsys.readouterr().out
+    assert "... and 5 more journal(s) with 5 paper(s)" in out
+    assert f"{n}. J{n - 1:03d}" in out
+    assert got == [f"10.1/{n - 1}"]

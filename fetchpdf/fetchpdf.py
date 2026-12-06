@@ -7785,13 +7785,19 @@ def _offer_openalex_content(failed, save_path_for, verbose=False, announce_none=
                     f"{oac.money(can * price)}? [y/N]{custom}: ")
     else:
         question = f"   Would you like to download those papers? [y/N]{custom}: "
-    count = _how_many(_ask_answer(question), can)
+    answer = _ask_answer(question)
+    count = _how_many(answer, can)
     if not count:
         print("   Nothing was downloaded from OpenAlex.")
         return []
+    if answer.strip().isdigit():
+        items = _pick_journals(items, count)
+        if items is None:
+            print("   Nothing was downloaded from OpenAlex.")
+            return []
     items = items[:count]
-    if count < can:
-        print(f"   Downloading the first {count}, for {oac.money(count * price)}.")
+    if len(items) < can:
+        print(f"   Downloading {len(items)}, for {oac.money(len(items) * price)}.")
 
     idents = {it.doi.lower(): by_doi[it.doi.lower()][0] for it in items}
 
@@ -7864,6 +7870,58 @@ def _skip_to_openalex(identifiers, args, single_output=None):
     if recovered and not single_output:
         _drop_from_failed_csv(args.output_dir, recovered)
     return 0
+
+
+#: Journals listed before "more" is needed to see the rest.
+_JOURNALS_SHOWN = 30
+
+
+def _pick_journals(items, count):
+    """After a custom number: which journals to take those *count* papers from.
+
+    Lists the journals of every paper on offer with how many each has, and
+    returns the papers of the chosen ones in run order. Enter keeps them all.
+    None when the user backs out (q, EOF, Ctrl+C). Only one journal: no question.
+    """
+    from . import openalex_content as oac
+    journals = oac.by_journal(items)
+    if len(journals) < 2:
+        return items
+
+    def show(start, stop):
+        for i, (name, k) in enumerate(journals[start:stop], start + 1):
+            print(f"   {i:>4}. {name[:70]}  ({k})")
+
+    print(f"\n   The {len(items)} papers on offer, by journal:")
+    show(0, _JOURNALS_SHOWN)
+    hidden = journals[_JOURNALS_SHOWN:]
+    if hidden:
+        print(f"         ... and {len(hidden)} more journal(s) with "
+              f"{sum(k for _, k in hidden)} paper(s); type 'more' to list them.")
+    while True:
+        reply = _ask_answer(f"   Take the {count} from which journals? Numbers like "
+                            f"1,3,5-7, or Enter for any: ", on_abort=None)
+        if reply is None:     # EOF or Ctrl+C: buy nothing
+            return None
+        reply = reply.strip()
+        if reply == "more" and hidden:
+            show(_JOURNALS_SHOWN, len(journals))
+            hidden = []
+            continue
+        if reply in ("q", "quit", "n", "no"):
+            return None
+        if not reply:
+            return items
+        picked = oac.parse_selection(reply, len(journals))
+        if picked is None:
+            print(f"   Please give numbers between 1 and {len(journals)}, e.g. 1,3,5-7.")
+            continue
+        names = {journals[i][0] for i in picked}
+        pool = [it for it in items if (it.journal or oac.NO_JOURNAL) in names]
+        if len(pool) < count:
+            print(f"   Those journals have {len(pool)} paper(s), fewer than {count}; "
+                  f"taking all {len(pool)}.")
+        return pool
 
 
 def _openalex_after_batch(failed, args):
