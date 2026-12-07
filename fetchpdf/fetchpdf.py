@@ -7733,7 +7733,8 @@ def _duration(seconds) -> str:
     return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m"
 
 
-def _offer_openalex_content(failed, save_path_for, verbose=False, announce_none=False):
+def _offer_openalex_content(failed, save_path_for, verbose=False, announce_none=False,
+                            supplements=False):
     """End of run: offer to buy the failed papers' PDFs from OpenAlex.
 
     Asks OpenAlex which of *failed* it holds a PDF of (one list call per 50
@@ -7742,6 +7743,12 @@ def _offer_openalex_content(failed, save_path_for, verbose=False, announce_none=
     so pipes, cron and --json only get the counts. *save_path_for(doi)* names
     where each PDF goes. Returns the identifiers (as given in *failed*) whose
     PDF was downloaded and passed the identity check.
+
+    Records that are not papers -- supplements, peer reviews -- are not
+    offered: OpenAlex's stored PDF for them is some other file, which the
+    identity check discards after it has been paid for. *supplements* (the
+    run's --pull-supplementary) brings supplements back, except one whose paper
+    already had its supplementary files pulled beside it this run or before.
     """
     from . import openalex_content as oac
 
@@ -7753,7 +7760,33 @@ def _offer_openalex_content(failed, save_path_for, verbose=False, announce_none=
     if not by_doi:
         return []
     key = oac.api_key()
-    available = oac.find_available([doi for _, doi in by_doi.values()], key=key)
+    skipped = {}
+    available = oac.find_available([doi for _, doi in by_doi.values()], key=key,
+                                   skipped=skipped, supplements=supplements)
+    already = [doi for doi, item in available.items()
+               if item.is_supplement and _supplements_on_disk(oac.supplement_parent(doi),
+                                                              save_path_for)]
+    for doi in already:
+        del available[doi]
+    if already:
+        print(f"\n📚 Not offering {len(already)} supplement(s) from OpenAlex: "
+              f"their paper's supplementary files were already downloaded.")
+    if skipped:
+        kinds = {}
+        for kind in skipped.values():
+            kinds[kind] = kinds.get(kind, 0) + 1
+        what = ", ".join(f"{count} {oac.NOT_PAPERS[kind]}"
+                         for kind, count in sorted(kinds.items(), key=lambda kv: -kv[1]))
+        are = "is" if len(skipped) == 1 else "are"
+        print(f"\n📚 Not offering {len(skipped)} OpenAlex PDF(s) whose record {are} not a "
+              f"paper ({what}): their stored PDF is a different file and would be "
+              f"discarded after paying for it.")
+        if oac.SUPPLEMENT in kinds:
+            print("   Run with --pull-supplementary to fetch supplements, including "
+                  "from OpenAlex when nothing else has them.")
+        if verbose:
+            for doi in skipped:
+                print(f"     {doi}")
     if not available:
         if announce_none:
             print(f"\n📚 None of the {len(by_doi)} are available through OpenAlex's "
@@ -7818,7 +7851,11 @@ def _offer_openalex_content(failed, save_path_for, verbose=False, announce_none=
     idents = {it.doi.lower(): by_doi[it.doi.lower()][0] for it in items}
 
     def accept(item, path):
-        if not _accept_downloaded_pdf(path, item.doi, item.pdf_url, verbose=verbose):
+        # A supplement does not print the title Crossref gives it ("Supplemental
+        # Material for ..."); it prints its paper's. So it is checked against
+        # the paper when its DOI names one.
+        judge_as = (oac.supplement_parent(item.doi) if item.is_supplement else None) or item.doi
+        if not _accept_downloaded_pdf(path, judge_as, item.pdf_url, verbose=verbose):
             return False
         _note_download_url(path, item.pdf_url)
         return True
@@ -7841,6 +7878,19 @@ def _offer_openalex_content(failed, save_path_for, verbose=False, announce_none=
         spent = f"; spent {oac.money(max(0.0, bal.available_usd - after.available_usd))}"
     print(f"📚 OpenAlex: downloaded {len(kept)} of {len(items)}{spent}.")
     return [idents[it.doi.lower()] for it in kept]
+
+
+def _supplements_on_disk(paper_doi, save_path_for) -> bool:
+    """True when *paper_doi*'s supplementary manifest beside its PDF lists files."""
+    if not paper_doi:
+        return False
+    try:
+        from .retrieval.supplementary import MANIFEST_SUFFIX, stem_for
+        manifest = stem_for(save_path_for(paper_doi)) + MANIFEST_SUFFIX
+        with open(manifest, "r", encoding="utf-8") as f:
+            return bool((json.load(f) or {}).get("files"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def _skip_to_openalex(identifiers, args, single_output=None):
@@ -7879,7 +7929,10 @@ def _skip_to_openalex(identifiers, args, single_output=None):
         return 0
     try:
         recovered = _offer_openalex_content(
-            todo, lambda doi: paths[doi.lower()], verbose=args.verbose, announce_none=True)
+            todo, lambda doi: paths.get(doi.lower()) or _record_save_path(
+                doi, args.output_dir, args.make_subfolder),
+            verbose=args.verbose, announce_none=True,
+            supplements=getattr(args, "pull_supplementary", False))
     except Exception as exc:      # noqa: BLE001
         print(f"   OpenAlex check failed ({type(exc).__name__}: {str(exc)[:200]}).")
         return 1
@@ -7945,7 +7998,9 @@ def _openalex_after_batch(failed, args):
     def save_path_for(doi):
         return _record_save_path(doi, args.output_dir, args.make_subfolder)
     try:
-        recovered = _offer_openalex_content(failed, save_path_for, verbose=args.verbose)
+        recovered = _offer_openalex_content(
+            failed, save_path_for, verbose=args.verbose,
+            supplements=getattr(args, "pull_supplementary", False))
     except Exception as exc:      # noqa: BLE001 - never lose the run's results to this
         print(f"   OpenAlex check failed ({type(exc).__name__}: {str(exc)[:200]}).")
         return failed, 0
@@ -9189,7 +9244,8 @@ def _main(argv=None, json_out=None):
         if not result and _openalex_offer_applies(args):
             try:
                 if _offer_openalex_content([resolved_identifier or args.doi],
-                                           lambda _doi: save_path, verbose=args.verbose):
+                                           lambda _doi: save_path, verbose=args.verbose,
+                                           supplements=args.pull_supplementary):
                     result = save_path
                     _record_source(source_out, "openalex_content")
             except Exception as exc:      # noqa: BLE001

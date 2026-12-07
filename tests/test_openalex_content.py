@@ -68,6 +68,59 @@ def test_find_available_keeps_only_pdfs_in_asked_order_and_spelling():
     assert "12345678" not in params["filter"]
 
 
+def _typed_works(*entries):
+    return Resp(payload={"results": [
+        {"id": f"https://openalex.org/{wid}", "doi": f"https://doi.org/{doi}", "type": kind,
+         "has_content": {"pdf": True}, "primary_location": {"source": None}}
+        for doi, wid, kind in entries]})
+
+
+TYPED = _typed_works(
+    ("10.1037/xge0001886", "W1", "article"),
+    ("10.1037/xge0001886.supp", "W2", "supplementary-materials"),
+    ("10.5256/f1000research.30013.r76816", "W3", "peer-review"),
+    ("10.31234/osf.io/dfex3", "W4", "preprint"))
+TYPED_DOIS = ["10.1037/xge0001886", "10.1037/xge0001886.supp",
+              "10.5256/f1000research.30013.r76816", "10.31234/osf.io/dfex3"]
+
+
+def test_find_available_leaves_out_supplements_and_peer_reviews():
+    # Measured: OpenAlex's PDF for a .supp record is the supplement or a
+    # disclosure form, and for a peer review the reviewed article -- the
+    # identity check discards both, after they were paid for.
+    s = Session({oac.API + "/works": TYPED})
+    skipped = {}
+    got = oac.find_available(TYPED_DOIS, session=s, skipped=skipped)
+    assert list(got) == ["10.1037/xge0001886", "10.31234/osf.io/dfex3"]
+    assert got["10.1037/xge0001886"].kind == "article"
+    assert skipped == {"10.1037/xge0001886.supp": "supplementary-materials",
+                       "10.5256/f1000research.30013.r76816": "peer-review"}
+    assert "type" in s.calls[0][1]["select"].split(",")
+
+
+def test_find_available_keeps_supplements_when_asked_but_never_peer_reviews():
+    s = Session({oac.API + "/works": TYPED})
+    skipped = {}
+    got = oac.find_available(TYPED_DOIS, session=s, skipped=skipped, supplements=True)
+    assert got["10.1037/xge0001886.supp"].is_supplement
+    assert skipped == {"10.5256/f1000research.30013.r76816": "peer-review"}
+
+
+def test_find_available_offers_a_doi_listed_as_both_supplement_and_paper():
+    s = Session({oac.API + "/works": _typed_works(
+        ("10.1/x", "W1", "supplementary-materials"), ("10.1/x", "W2", "article"))})
+    skipped = {}
+    got = oac.find_available(["10.1/x"], session=s, skipped=skipped)
+    assert got["10.1/x"].work_id == "W2" and skipped == {}
+
+
+def test_supplement_parent():
+    assert oac.supplement_parent("10.1037/xge0001886.supp") == "10.1037/xge0001886"
+    assert oac.supplement_parent("10.1037/XGE0001886.SUPP") == "10.1037/XGE0001886"
+    assert oac.supplement_parent("10.6084/m9.figshare.123") is None
+    assert oac.supplement_parent(".supp") is None
+
+
 def test_find_available_batches_and_survives_a_failed_batch():
     dois = [f"10.1/{i}" for i in range(oac.BATCH + 5)]
 
@@ -152,7 +205,7 @@ def fake_oac(monkeypatch, tmp_path):
     """OpenAlex has PDFs for every 10.1038 DOI; downloads write a real PDF."""
     state = {"bal": oac.Balance(0.98, 0, 0.01, 3700), "downloads": []}
     monkeypatch.setattr(oac, "api_key", lambda: "secret-key")
-    monkeypatch.setattr(oac, "find_available", lambda dois, key=None: {
+    monkeypatch.setattr(oac, "find_available", lambda dois, key=None, **kw: {
         d: oac.Available(d, f"W{i}") for i, d in enumerate(dois) if d.startswith("10.1038")})
     monkeypatch.setattr(oac, "balance", lambda key: state["bal"])
 
@@ -371,7 +424,7 @@ def test_by_journal_and_parse_selection():
 def journals(fake_oac, monkeypatch):
     """10.1038/0-5: Nature x3, Cell x2, Lancet x1 -- in that run order mixed."""
     names = ["Nature", "Cell", "Nature", "Lancet", "Cell", "Nature"]
-    monkeypatch.setattr(oac, "find_available", lambda dois, key=None: {
+    monkeypatch.setattr(oac, "find_available", lambda dois, key=None, **kw: {
         d: oac.Available(d, f"W{i}", names[i]) for i, d in enumerate(dois)})
     monkeypatch.setattr(fp, "_stdio_is_interactive", lambda: True)
     return [f"10.1038/{i}" for i in range(6)]
@@ -436,7 +489,7 @@ def test_y_skips_the_journal_question(journals, monkeypatch, tmp_path):
 
 def test_long_journal_lists_are_cut_and_more_shows_the_rest(fake_oac, monkeypatch, tmp_path, capsys):
     n = fp._JOURNALS_SHOWN + 5
-    monkeypatch.setattr(oac, "find_available", lambda dois, key=None: {
+    monkeypatch.setattr(oac, "find_available", lambda dois, key=None, **kw: {
         d: oac.Available(d, f"W{i}", f"J{i:03d}") for i, d in enumerate(dois)})
     monkeypatch.setattr(fp, "_stdio_is_interactive", lambda: True)
     _replies(monkeypatch, "1", "more", str(n))
@@ -445,3 +498,65 @@ def test_long_journal_lists_are_cut_and_more_shows_the_rest(fake_oac, monkeypatc
     assert "... and 5 more journal(s) with 5 paper(s)" in out
     assert f"{n}. J{n - 1:03d}" in out
     assert got == [f"10.1/{n - 1}"]
+
+
+# ------------------------------------------------------- supplements in the offer
+
+@pytest.fixture
+def supp_oac(fake_oac, monkeypatch):
+    """A paper, its APA supplement and a peer review, all with OpenAlex PDFs."""
+    def find(dois, key=None, skipped=None, supplements=False):
+        out = {}
+        for i, d in enumerate(dois):
+            kind = ("supplementary-materials" if d.endswith(".supp")
+                    else "peer-review" if ".r7" in d else "article")
+            if kind in oac.NOT_PAPERS and not (supplements and kind == oac.SUPPLEMENT):
+                skipped[d] = kind
+                continue
+            out[d] = oac.Available(d, f"W{i}", kind=kind)
+        return out
+    monkeypatch.setattr(oac, "find_available", find)
+    monkeypatch.setattr(fp, "_stdio_is_interactive", lambda: True)
+    judged = []
+    monkeypatch.setattr(fp, "_accept_downloaded_pdf",
+                        lambda path, doi, *a, **k: judged.append(doi) or True)
+    fake_oac["judged"] = judged
+    return fake_oac
+
+
+SUPP_RUN = ["10.1037/xge0001886.supp", "10.5256/f1000research.30013.r76816", "10.1037/a1"]
+
+
+def test_offer_skips_non_papers_and_says_how_to_get_supplements(
+        supp_oac, monkeypatch, tmp_path, capsys):
+    _answer(monkeypatch, "y")
+    got = _offer(SUPP_RUN, tmp_path)
+    out = capsys.readouterr().out
+    assert got == ["10.1037/a1"] and supp_oac["downloads"] == ["10.1037/a1"]
+    assert "Not offering 2 OpenAlex PDF(s)" in out
+    assert "1 supplementary material" in out and "1 peer review" in out
+    assert "--pull-supplementary" in out
+
+
+def test_pull_supplementary_buys_a_supplement_and_judges_it_as_its_paper(
+        supp_oac, monkeypatch, tmp_path, capsys):
+    _answer(monkeypatch, "y")
+    got = fp._offer_openalex_content(
+        SUPP_RUN, lambda d: str(tmp_path / (d.replace("/", "_") + ".pdf")), supplements=True)
+    assert sorted(got) == ["10.1037/a1", "10.1037/xge0001886.supp"]
+    assert "10.5256/f1000research.30013.r76816" not in supp_oac["downloads"]
+    # The supplement prints its paper's title, not "Supplemental Material for".
+    assert sorted(supp_oac["judged"]) == ["10.1037/a1", "10.1037/xge0001886"]
+
+
+def test_pull_supplementary_skips_a_supplement_already_pulled_with_its_paper(
+        supp_oac, monkeypatch, tmp_path, capsys):
+    def where(d):
+        return str(tmp_path / (d.replace("/", "_") + ".pdf"))
+    from fetchpdf.retrieval.supplementary import MANIFEST_SUFFIX, stem_for
+    with open(stem_for(where("10.1037/xge0001886")) + MANIFEST_SUFFIX, "w") as f:
+        json.dump({"files": [{"name": "xge0001886_supplementary_info_1.pdf"}]}, f)
+    _answer(monkeypatch, "y")
+    got = fp._offer_openalex_content(SUPP_RUN, where, supplements=True)
+    assert got == ["10.1037/a1"]
+    assert "their paper's supplementary files were already downloaded" in capsys.readouterr().out

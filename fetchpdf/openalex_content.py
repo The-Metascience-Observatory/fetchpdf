@@ -12,6 +12,11 @@ Checked against the live API on 2026-12-05:
   ``prepaid_remaining_usd`` and ``endpoint_costs_usd.content`` -- the price of
   one PDF ($0.01).
 * ``GET content.openalex.org/works/{W-id}.pdf?api_key=KEY`` is the download.
+* A work's ``type`` matters: for ``supplementary-materials`` and
+  ``peer-review`` records the stored PDF is whatever their link served -- an
+  APA supplement or disclosure form, the reviewed article itself -- and never
+  passes the identity check, so they are not offered (see NOT_PAPERS) --
+  except supplements on a run that asked for supplementary files.
   It takes an OpenAlex work id, not a DOI, and the key only as a query
   parameter. A 4xx/5xx costs nothing; a 429 whose reason is ``daily_budget``
   means the key has nothing left to spend today.
@@ -40,6 +45,20 @@ DEFAULT_PDF_PRICE_USD = 0.01
 #: what proxies truncate, and the call costs the same either way.
 BATCH = 50
 
+#: OpenAlex work types whose stored PDF is not the record's own document, so
+#: buying it only pays for a file the identity check then discards. Measured on
+#: a run of 27 purchases: 5 APA ``*.supp`` records (the PDF was the supplement
+#: or an Open Practices Disclosure Form, never titled "Supplemental Material
+#: for ...") and 2 peer-review records (an F1000 report whose PDF was the whole
+#: article; a PCI "Author response" whose PDF was the recommendation) -- 7 of
+#: the 12 discards.
+SUPPLEMENT = "supplementary-materials"
+
+NOT_PAPERS = {
+    "supplementary-materials": "supplementary material",
+    "peer-review": "peer review",
+}
+
 _HEADERS = {"User-Agent": POLITE_USER_AGENT, "Accept": "application/json"}
 
 
@@ -65,6 +84,11 @@ class Available:
     doi: str            # as asked, not as OpenAlex spells it
     work_id: str        # "W2159974629"
     journal: str = ""   # the primary location's source name, "" when OpenAlex has none
+    kind: str = ""      # OpenAlex's work type, "article", "supplementary-materials", ...
+
+    @property
+    def is_supplement(self) -> bool:
+        return self.kind == SUPPLEMENT
 
     @property
     def pdf_url(self) -> str:
@@ -80,6 +104,19 @@ def _norm(doi: str) -> str:
     return doi
 
 
+def supplement_parent(doi: str) -> Optional[str]:
+    """The paper a supplement's DOI belongs to, when the DOI says so.
+
+    APA mints its supplements as the article's DOI plus ".supp"
+    (10.1037/xge0001886.supp). Other publishers' supplement DOIs name no
+    parent, and None is returned for them.
+    """
+    d = (doi or "").strip()
+    if d.lower().endswith(".supp") and len(d) > 5:
+        return d[:-5]
+    return None
+
+
 def _filterable(doi: str) -> bool:
     # "|" separates values and "," separates filters in OpenAlex's syntax;
     # a DOI holding either cannot be asked for in a list call.
@@ -87,11 +124,17 @@ def _filterable(doi: str) -> bool:
 
 
 def find_available(dois: Iterable[str], key: Optional[str] = None,
-                   session=None, timeout: float = 30) -> Dict[str, Available]:
+                   session=None, timeout: float = 30,
+                   skipped: Optional[Dict[str, str]] = None,
+                   supplements: bool = False) -> Dict[str, Available]:
     """{doi: Available} for each DOI OpenAlex holds a PDF of.
 
     One list call per BATCH DOIs. A call that fails leaves its DOIs out
     rather than ending the check: the answer is "not known to be available".
+    Works whose type is in NOT_PAPERS are left out too -- supplements
+    excepted when *supplements* is true, for a run that asked for them; when
+    *skipped* is given it is filled with {doi as asked: OpenAlex type} for
+    each work left out.
     """
     http = session or requests
     wanted: Dict[str, str] = {}
@@ -105,7 +148,7 @@ def find_available(dois: Iterable[str], key: Optional[str] = None,
         chunk = keys[i:i + BATCH]
         params = {
             "filter": "doi:" + "|".join(chunk),
-            "select": "id,doi,has_content,primary_location",
+            "select": "id,doi,type,has_content,primary_location",
             "per_page": 100,
         }
         if key:
@@ -123,11 +166,22 @@ def find_available(dois: Iterable[str], key: Optional[str] = None,
                 continue
             if not (work.get("has_content") or {}).get("pdf"):
                 continue
+            kind = (work.get("type") or "").strip().lower()
+            if kind in NOT_PAPERS and not (supplements and kind == SUPPLEMENT):
+                if skipped is not None:
+                    skipped[wanted[doi]] = kind
+                continue
             work_id = (work.get("id") or "").rstrip("/").rsplit("/", 1)[-1]
             if work_id.startswith("W"):
                 source = (work.get("primary_location") or {}).get("source") or {}
                 found[doi] = Available(doi=wanted[doi], work_id=work_id,
-                                       journal=(source.get("display_name") or "").strip())
+                                       journal=(source.get("display_name") or "").strip(),
+                                       kind=kind)
+    if skipped is not None:
+        # A DOI OpenAlex lists twice -- a supplement record and the paper --
+        # is offered, not skipped.
+        for d in found:
+            skipped.pop(wanted[d], None)
     # In the order asked, so the prompt and the downloads follow the run.
     return {wanted[d]: found[d] for d in keys if d in found}
 
