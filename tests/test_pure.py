@@ -1045,7 +1045,7 @@ class TestAWrongPdfDoesNotEndTheSearch:
         monkeypatch.setattr(fpd.requests, "get", lambda *a, **kw: self._page())
         # Every candidate downloads fine and every one is somebody else's paper.
         monkeypatch.setattr(fpd, "_accept_downloaded_pdf",
-                            lambda path, doi, url="", verbose=False: False)
+                            lambda path, doi, url="", verbose=False, **kw: False)
 
         save = tmp_path / "rec.pdf"
         won = fpd.try_landing_page_pdf_fallback(
@@ -1073,7 +1073,7 @@ class TestAWrongPdfDoesNotEndTheSearch:
                 for i in range(5)])
         monkeypatch.setattr(fpd.requests, "get", lambda *a, **kw: self._page())
         monkeypatch.setattr(fpd, "_accept_downloaded_pdf",
-                            lambda path, doi, url="", verbose=False: "2.pdf" in url)
+                            lambda path, doi, url="", verbose=False, **kw: "2.pdf" in url)
 
         save = tmp_path / "rec.pdf"
         won = fpd.try_landing_page_pdf_fallback(
@@ -1090,7 +1090,7 @@ class TestAWrongPdfDoesNotEndTheSearch:
 
         judged = []
         monkeypatch.setattr(fpd, "_accept_downloaded_pdf",
-                            lambda path, doi, url="", verbose=False: judged.append(path) or False)
+                            lambda path, doi, url="", verbose=False, **kw: judged.append(path) or False)
 
         assert fpd.fetch_pdf("10.1234/x", str(existing)) == str(existing)
         assert judged == [], "a pre-existing artifact was put on trial"

@@ -651,7 +651,8 @@ def _report_unverified_keeps() -> None:
         print(f"     ... and {len(kept) - 20} more")
 
 
-def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=False) -> bool:
+def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=False,
+                           quiet_reject: bool = False) -> bool:
     """True if the bytes just written are this DOI's paper. Deletes them if not.
 
     ONLY this paper's own material. A PDF the paper CITES belongs to somebody
@@ -663,6 +664,12 @@ def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=Fals
     Returning False rather than aborting is the point: the caller's loop moves
     on to the next candidate, so a wrong hit costs one request instead of
     ending the search on somebody else's document.
+
+    `quiet_reject` keeps the "Discarded" warning to --verbose. It is for URLs
+    that were only ever a guess -- a link scraped off a landing page because it
+    ends in .pdf -- where a refusal is the check doing its routine job, not
+    news. ashpublications.org links its job-ads PDF from every article page,
+    and every Blood fetch that reached the scraper warned about it.
     """
     if not save_path or not os.path.exists(save_path):
         return False
@@ -740,10 +747,11 @@ def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=Fals
         return True
 
     _note_rejected(doi, url)
-    _print_yellow_warning(
-        f"⚠️  Discarded a PDF fetched for {doi}: {verdict.reason}"
-        + (f"\n     source: {url[:110]}" if url else "")
-    )
+    if verbose or not quiet_reject:
+        _print_yellow_warning(
+            f"⚠️  Discarded a PDF fetched for {doi}: {verdict.reason}"
+            + (f"\n     source: {url[:110]}" if url else "")
+        )
     _unlink_quietly(save_path)
     return False
 
@@ -2233,7 +2241,7 @@ def try_download_with_session(url: str, save_path: str, referer: str = None, ver
 
 
 def _download_and_accept(url: str, save_path: str, doi: str, verbose=False,
-                         referer: str = None) -> bool:
+                         referer: str = None, quiet_reject: bool = False) -> bool:
     """Download url to save_path and keep it only if it is this record's PDF.
 
     `try_download` accepts any body labelled application/pdf, so on its own it
@@ -2250,7 +2258,8 @@ def _download_and_accept(url: str, save_path: str, doi: str, verbose=False,
         ok = try_download(url, save_path, verbose)
     else:
         ok = try_download_with_session(url, save_path, referer=referer, verbose=verbose)
-    return ok and _accept_downloaded_pdf(save_path, doi, url, verbose)
+    return ok and _accept_downloaded_pdf(save_path, doi, url, verbose,
+                                         quiet_reject=quiet_reject)
 
 
 def _is_plausible_http_url(url: str) -> bool:
@@ -2594,6 +2603,12 @@ def try_landing_page_pdf_fallback(doi: str, landing_url: str, save_path: str, ve
                                                verbose=verbose)
     scraped_urls = [c.url for c in scraped]
     candidate_urls = deterministic + [u for u in scraped_urls if u not in deterministic]
+    # Links picked off the page by shape alone. A wrong one of these is routine
+    # (site-wide PDFs such as a journal's job ads), so its refusal stays quiet
+    # unless --verbose. The page's declared PDF and the per-publisher patterns
+    # are claims that this IS the paper, and a wrong one is still reported.
+    guessed = {c.url for c in scraped
+               if c.origin != ORIGIN_DECLARED and c.url not in deterministic}
 
     # Not every DOI has a paper behind it. A magazine news item is a complete,
     # correct result with no full text to fetch, and reporting it as "Nothing
@@ -2625,7 +2640,8 @@ def try_landing_page_pdf_fallback(doi: str, landing_url: str, save_path: str, ve
         # A valid PDF is not necessarily THIS paper's PDF: on a page whose own
         # PDF is bot-walled, the first candidate that returns application/pdf
         # is a document from the reference list. _download_and_accept judges it.
-        if _download_and_accept(candidate, save_path, doi, verbose):
+        quiet = candidate in guessed
+        if _download_and_accept(candidate, save_path, doi, verbose, quiet_reject=quiet):
             if verbose:
                 print(f"✅ Landing-page extracted PDF success for {doi}")
             return True
@@ -2635,7 +2651,7 @@ def try_landing_page_pdf_fallback(doi: str, landing_url: str, save_path: str, ve
         # are the only ones where visiting a referer first has ever mattered.
         # A candidate the identity check just refused is skipped by the helper.
         if index < _LANDING_SESSION_RETRIES and _download_and_accept(
-            candidate, save_path, doi, verbose, referer=final_landing
+            candidate, save_path, doi, verbose, referer=final_landing, quiet_reject=quiet
         ):
             if verbose:
                 print(f"✅ Landing-page session PDF success for {doi}")
