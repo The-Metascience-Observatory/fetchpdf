@@ -12,14 +12,11 @@ Checked against the live API on 2026-12-05:
   ``prepaid_remaining_usd`` and ``endpoint_costs_usd.content`` -- the price of
   one PDF ($0.01).
 * ``GET content.openalex.org/works/{W-id}.pdf?api_key=KEY`` is the download.
-* A work's ``type`` matters: for ``supplementary-materials`` and
-  ``peer-review`` records the stored PDF is whatever their link served -- an
-  APA supplement or disclosure form, the reviewed article itself -- and never
-  passes the identity check, so they are not offered (see NOT_PAPERS) --
-  except supplements on a run that asked for supplementary files.
   It takes an OpenAlex work id, not a DOI, and the key only as a query
   parameter. A 4xx/5xx costs nothing; a 429 whose reason is ``daily_budget``
   means the key has nothing left to spend today.
+* A work's ``type`` matters: records that are not papers (NOT_PAPERS) are not
+  offered -- except supplements on a run that asked for supplementary files.
 
 The key never appears in anything this module returns or prints.
 """
@@ -45,18 +42,31 @@ DEFAULT_PDF_PRICE_USD = 0.01
 #: what proxies truncate, and the call costs the same either way.
 BATCH = 50
 
-#: OpenAlex work types whose stored PDF is not the record's own document, so
-#: buying it only pays for a file the identity check then discards. Measured on
-#: a run of 27 purchases: 5 APA ``*.supp`` records (the PDF was the supplement
-#: or an Open Practices Disclosure Form, never titled "Supplemental Material
-#: for ...") and 2 peer-review records (an F1000 report whose PDF was the whole
-#: article; a PCI "Author response" whose PDF was the recommendation) -- 7 of
-#: the 12 discards.
+#: OpenAlex work types that are not papers, so their PDF is not offered:
+#: {type: how the offer names it}. The first two were measured: in a run of 27
+#: purchases, 5 APA ``*.supp`` records (the PDF was the supplement or an Open
+#: Practices Disclosure Form, never titled "Supplemental Material for ...") and
+#: 2 peer-review records (an F1000 report whose PDF was the whole article; a
+#: PCI "Author response" whose PDF was the recommendation) were 7 of the 12
+#: files the identity check discarded after they were paid for. The rest --
+#: covers and contents pages, datasets, encyclopedia entries, library guides,
+#: grants, OpenAlex's catch-all -- are not what a paper fetcher is for.
+#:
+#: ``erratum`` and ``retraction`` are deliberately absent. Both carry their own
+#: DOI, and OpenAlex's PDF for them is the notice itself (sampled 2026-12-07:
+#: Springer, Nature, Wiley, Hindawi, MDPI, IOP, Emerald), which prints its own
+#: title and passes the identity check. A run that lists one wants the notice.
 SUPPLEMENT = "supplementary-materials"
 
 NOT_PAPERS = {
     "supplementary-materials": "supplementary material",
     "peer-review": "peer review",
+    "paratext": "front matter",
+    "dataset": "dataset",
+    "reference-entry": "reference entry",
+    "libguides": "library guide",
+    "grant": "grant",
+    "other": "other",
 }
 
 _HEADERS = {"User-Agent": POLITE_USER_AGENT, "Accept": "application/json"}

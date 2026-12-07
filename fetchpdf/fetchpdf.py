@@ -7779,8 +7779,7 @@ def _offer_openalex_content(failed, save_path_for, verbose=False, announce_none=
                          for kind, count in sorted(kinds.items(), key=lambda kv: -kv[1]))
         are = "is" if len(skipped) == 1 else "are"
         print(f"\n📚 Not offering {len(skipped)} OpenAlex PDF(s) whose record {are} not a "
-              f"paper ({what}): their stored PDF is a different file and would be "
-              f"discarded after paying for it.")
+              f"paper ({what}).")
         if oac.SUPPLEMENT in kinds:
             print("   Run with --pull-supplementary to fetch supplements, including "
                   "from OpenAlex when nothing else has them.")

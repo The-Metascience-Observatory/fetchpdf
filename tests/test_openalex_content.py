@@ -106,6 +106,25 @@ def test_find_available_keeps_supplements_when_asked_but_never_peer_reviews():
     assert skipped == {"10.5256/f1000research.30013.r76816": "peer-review"}
 
 
+@pytest.mark.parametrize("kind", ["paratext", "dataset", "reference-entry", "libguides",
+                                  "grant", "other"])
+def test_find_available_leaves_out_other_non_papers(kind):
+    s = Session({oac.API + "/works": _typed_works(("10.1/x", "W1", kind))})
+    skipped = {}
+    assert oac.find_available(["10.1/x"], session=s, skipped=skipped,
+                              supplements=True) == {}
+    assert skipped == {"10.1/x": kind}
+
+
+@pytest.mark.parametrize("kind", ["article", "preprint", "review", "letter", "editorial",
+                                  "book-chapter", "erratum", "retraction"])
+def test_find_available_offers_papers_and_notices(kind):
+    # An erratum or retraction has its own DOI, and OpenAlex's PDF for it is
+    # the notice, which prints its own title: a run that lists one wants it.
+    s = Session({oac.API + "/works": _typed_works(("10.1/x", "W1", kind))})
+    assert list(oac.find_available(["10.1/x"], session=s)) == ["10.1/x"]
+
+
 def test_find_available_offers_a_doi_listed_as_both_supplement_and_paper():
     s = Session({oac.API + "/works": _typed_works(
         ("10.1/x", "W1", "supplementary-materials"), ("10.1/x", "W2", "article"))})
