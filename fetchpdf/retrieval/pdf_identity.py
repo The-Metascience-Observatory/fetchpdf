@@ -94,6 +94,21 @@ TITLE_PAGES = 3
 #: the USDA report's title scores 0.11. Nothing lands near 0.85 by accident.
 TITLE_BLOCK_MIN = 0.85
 
+#: The same, for the title printed on the front pages, which is looser because
+#: a preprint's title drifts between versions while the paper stays the same.
+#: Three OSF/PsyArXiv PDFs that were the right work were refused at 0.85:
+#: 10.31219/osf.io/jnk78 (0.68: Crossref appends "Stage 1 report: In-Principle
+#: Acceptance for the Journal Memory." to the printed title),
+#: 10.31234/osf.io/dfex3 (0.77: retitled "...mind wandering using tDCS?" to
+#: "...mind-wander by transcranial direct current stimulation") and
+#: 10.1037/mot0000271's preprint (0.84: "implicit motive development" became
+#: "the motivational brain"). The floor sits above the highest front-page score
+#: any hand-confirmed wrong file reached across 47 of them from two corpora,
+#: 0.62 (see TITLE_BLOCK_PARTIAL) -- a margin of three points, so a wrong file
+#: that clears it should be reported, not absorbed by lowering this further.
+#: The embedded-title and cover-sheet checks keep TITLE_BLOCK_MIN.
+TITLE_ON_PAGE_MIN = 0.65
+
 #: A PDF shorter than this fraction of the pages the record spans is a preview
 #: or a supplement, not the article -- even though it carries the article's own
 #: DOI and title, which is exactly why the identity signals pass it.
@@ -410,7 +425,7 @@ def verify_pdf_identity(source, doi: Optional[str] = None,
             return truncated or IdentityVerdict(
                 VERIFIED, "article title found on the front pages", ["title-on-page"])
         fraction = matched_fraction(wanted_title, squashed_front)
-        if fraction >= TITLE_BLOCK_MIN:
+        if fraction >= TITLE_ON_PAGE_MIN:
             return truncated or IdentityVerdict(
                 VERIFIED,
                 "article title matches the front pages ({:.0%} of it)".format(fraction),
