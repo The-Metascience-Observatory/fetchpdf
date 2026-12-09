@@ -1,7 +1,7 @@
 # Retrieval and validation details
 
 Technical details, examples, and measurements for FetchPDF retrieval.
-For usage and format priorities, see the [README](../README.md#the-tier-ladder).
+For usage and format priorities, see the [README](../README.md#the-tier-ladder-for-llmsai).
 
 ## Reordering without editing code
 

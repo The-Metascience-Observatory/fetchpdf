@@ -1282,7 +1282,7 @@ still displays comes back as JATS.
 - requests, urllib3, python-dotenv
 - pypdf (every retrieved PDF is identity-checked, so a PDF text engine is required)
 
-Playwright is optional (the `browser` extra; see [Installation](#optional-install-playwright-and-chromium-for-browser-automation-experimental)). Optional extras are listed under [Optional extras](#optional-extras).
+Playwright is optional (the `browser` extra; see [Installation](#optional-install-playwright-and-chromium-for-browser-automation)). Optional extras are listed under [Optional extras](#optional-extras).
 
 ## Troubleshooting
 
