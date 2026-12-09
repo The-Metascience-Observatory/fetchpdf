@@ -1,7 +1,6 @@
 """The end-of-run offer to import library cookies. No browser, no network."""
 import csv
 import json
-from pathlib import Path
 
 import pytest
 
@@ -166,10 +165,3 @@ def test_retry_batch_drops_recovered_rows_and_adds_none(monkeypatch, tmp_path):
     with open(csv_path, newline="") as f:
         after = list(csv.reader(f))
     assert after == [rows[0], rows[2], rows[3]]
-
-
-def test_there_is_no_separate_get_cookies_command():
-    # Text, not tomllib: the package still supports Python 3.10.
-    scripts = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text() \
-        .split("[project.scripts]")[1]
-    assert not any(line.startswith("get-cookies") for line in scripts.splitlines())

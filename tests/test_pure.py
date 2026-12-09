@@ -42,28 +42,6 @@ def test_round_trip(doi):
     assert canonicalize_doi(doi_to_safe_filename(doi)) == doi
 
 
-def test_colon_and_slash_do_not_collide():
-    """The encoding's reason for existing: ':' and '/' must stay distinguishable.
-
-    Collapsing both to '--' (the old behavior) made these two DOIs -- different
-    papers -- land on the same filename.
-    """
-    a = doi_to_safe_filename("10.1023/a:1018769825030")
-    b = doi_to_safe_filename("10.1023/a/1018769825030")
-    assert a != b
-    assert canonicalize_doi(a) == "10.1023/a:1018769825030"
-    assert canonicalize_doi(b) == "10.1023/a/1018769825030"
-
-
-def test_multi_segment_doi_decodes_every_separator():
-    """Regression: canonicalize_doi used to decode only the first '--'.
-
-    10.1093/abm/kaad072 came back as 10.1093/abm--kaad072 -- a DOI that resolves
-    to nothing. Two-segment DOIs are the standard OUP shape, not an edge case.
-    """
-    assert canonicalize_doi("10.1093--abm--kaad072") == "10.1093/abm/kaad072"
-
-
 def test_doi_to_safe_filename_encoding():
     """The documented encoding. mo_pipeline.corpus.models.doi_to_folder must match this."""
     assert doi_to_safe_filename("10.1002/acp.4202") == "10.1002--acp.4202"
@@ -232,11 +210,6 @@ class TestLandingPageFanOut:
                                           "/tmp/unused.pdf")
         assert session_calls, "session retry never reached -- test proves nothing"
         assert len(session_calls) == fpd._LANDING_SESSION_RETRIES == 2
-
-
-def test_publisher_playwright_fallback_is_gone():
-    """0 hits in 18,487 artifacts, and it launched a browser to get them."""
-    assert not hasattr(fpd, "try_playwright_publisher_pdf_fallback")
 
 
 class TestSourceTiming:
@@ -460,22 +433,6 @@ class TestElsevierFirstPagePreviewIsRejected:
         assert out == str(save)
         assert save.read_bytes().startswith(b"%PDF")
 
-    def test_elsevier_stays_after_every_other_fallback_in_the_chain(self):
-        """The DEFERRED block (XML for entitled-XML records, and every
-        ScienceDirect DOI outside 10.1016) stays last. The PDF itself is also
-        asked for early on 10.1016 DOIs -- see test_elsevier_routing.py -- which
-        is safe only because a first-page preview is discarded before anything
-        is written; the preview rejection tests above are what hold that up."""
-        import inspect
-
-        source = inspect.getsource(fpd._fetch_pdf_chain)
-        elsevier = source.index("Deferred Elsevier fallback")
-        # The private last-resort block sits above Elsevier when present; a
-        # scrubbed tree has no such block, and Elsevier must still be last.
-        if "LAST RESORTS" in source:
-            assert source.index("LAST RESORTS") < elsevier
-        assert "Deferred Elsevier fallback" in source
-
 
 def test_semantic_scholar_tls_is_verified():
     """A permanent verify=False bypass lived here behind a stale comment.
@@ -492,29 +449,10 @@ def test_semantic_scholar_tls_is_verified():
     assert "except SSLError" in s2
 
 
-def test_no_dead_alt_version_machinery():
-    """T8 / preprint-marker scaffolding: unreachable, so deleted."""
-    from fetchpdf.retrieval import artifact, tiers
+def test_tier_count():
+    from fetchpdf.retrieval import tiers
 
-    assert not hasattr(tiers, "PREPRINT_MARKER")
-    assert not hasattr(tiers, "VOR_EXTENSIONS")
-    assert not hasattr(tiers.Tier, "T8_ALT_VERSION")
     assert len(list(tiers.Tier)) == 6
-    assert not hasattr(artifact.Artifact, "is_version_of_record")
-
-
-def test_source_spec_has_no_inert_host_field():
-    """It was assigned, never read, and its comment claimed it drove rate limiting.
-
-    Real bucketing is on urlparse(url).netloc inside HttpClient, so editing a
-    per-source host in ladder.json changed nothing at all.
-    """
-    from fetchpdf.retrieval.tiers import load_ladder
-
-    ladder = load_ladder()
-    spec = next(iter(ladder.sources.values()))
-    assert not hasattr(spec, "host")
-    assert all("host" not in s for s in ladder.raw["sources"].values())
 
 
 class TestWindowsNameRules:

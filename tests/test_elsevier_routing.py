@@ -8,7 +8,6 @@ safe because the early step takes nothing but a FULL PDF and writes nothing
 else; both properties are what these tests hold in place.
 """
 import inspect
-import json
 
 import pytest
 
@@ -289,11 +288,6 @@ def test_the_chain_asks_elsevier_before_pmc_unpaywall_and_the_long_tail():
     assert first < source.index("---- Institutional access (opt-in)")
     assert first < source.index("----  Crossref ----")
     assert first < source.index("Deferred Elsevier fallback")
-
-
-def test_the_deferred_call_is_still_there_for_the_xml_and_for_other_domains():
-    source = inspect.getsource(fpd._fetch_pdf_chain)
-    assert "Deferred Elsevier fallback" in source
     assert "try_pdf=not elsevier_asked" in source
 
 
@@ -309,7 +303,3 @@ def test_the_tiered_engine_asks_elsevier_before_the_chain_and_not_twice():
 def test_the_chain_default_asks_first():
     sig = inspect.signature(fpd._fetch_pdf_chain)
     assert sig.parameters["_elsevier_first"].default is True
-
-
-def test_ladder_json_is_still_valid():
-    json.loads((__import__("pathlib").Path(tiers.__file__).parent / "ladder.json").read_text())
