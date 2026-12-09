@@ -28,6 +28,11 @@ from fetchpdf.retrieval.identifiers import IdentifierSet
 from fetchpdf.retrieval.ratelimit import HostRateLimiter
 from fetchpdf.retrieval.supplementary import _looks_like_a_document
 from fetchpdf.retrieval.tiers import load_ladder
+from fetchpdf.retrieval.supplementary import _safe_member_name, _unique_name
+from fetchpdf.retrieval import supplementary
+from fetchpdf.retrieval.supplement_index import _matches_href, classify_role
+from types import SimpleNamespace as N
+from fetchpdf.retrieval.supplement_jci import enumerate_jci
 
 
 # --------------------------------------------------------------------------
@@ -3231,3 +3236,91 @@ def test_wayback_outage_is_reported_as_blocked_not_as_nothing_listed():
         assert files == []
         assert reports[0]["status"] == "blocked"
         assert "Internet Archive" in reports[0]["reason"]
+
+
+def test_cleaned_names_that_collide_get_the_index():
+    taken = set()
+    first = _unique_name("/d", _safe_member_name("a b.csv", ".csv", 1), 1, taken)
+    second = _unique_name("/d", _safe_member_name("a_b.csv", ".csv", 2), 2, taken)
+    third = _unique_name("/d", "A_B.csv", 3, taken)          # case-insensitive FS
+    assert (first, second, third) == ("a_b.csv", "a_b_2.csv", "A_B_3.csv")
+    assert _unique_name("/other", "a_b.csv", 4, taken) == "a_b.csv"
+
+
+def test_derive_status_ladder():
+    lost = [{"reason": next(iter(supplementary._LOST_REASONS))}]
+    assert supplementary._derive_status(["a.csv"], [], [], []) == "incomplete"
+    assert supplementary._derive_status([], lost, [{"f": 1}], []) == "partial"
+    assert supplementary._derive_status([], [], [{"f": 1}], []) == "ok"
+    assert supplementary._derive_status([], [], [], [{"status": "error"}]) == "error"
+    assert supplementary._derive_status([], [], [], []) == "none_found"
+
+def test_record_path_resolves_linked_deposit_under_artifact_root(tmp_path):
+    # Linked-deposit files record "<slug>/<name>" relative to
+    # <stem>_data_artifacts/, not to the manifest's directory.
+    flat = supplementary.record_path(str(tmp_path), "paper", "paper_si_1.csv")
+    assert flat == os.path.join(str(tmp_path), "paper_si_1.csv")
+    nested = supplementary.record_path(str(tmp_path), "paper", "zenodo_1/data.csv")
+    assert nested == os.path.join(str(tmp_path), "paper" + supplementary.DATA_ARTIFACT_INFIX,
+                                  "zenodo_1/data.csv")
+
+
+@pytest.mark.parametrize("extension", ["pdf", "jpg", "png", "docx", "csv", "h5"])
+def test_dotted_jats_asset_without_file_extension_matches(extension):
+    assert _matches_href("pone.0312714.s001." + extension, {"pone.0312714.s001"})
+
+@pytest.mark.parametrize("left,right", [
+    ("pone.0312714.g001", "pone.0312714.g002"),
+    ("pone.0312714.t001.jpg", "pone.0312714.t002"),
+    ("pone.0312714.s001", "pone.0312714.s002"),
+    ("pone.0312714.s001.unknown", "pone.0312714.s001"),
+])
+def test_distinct_publisher_assets_are_never_collapsed(left, right):
+    assert not _matches_href(left, {right})
+
+def test_same_asset_encodings_paths_queries_and_case():
+    assert _matches_href("pone.0312714.g001.jpg", {"https://example.org/PONE.0312714.G001.PNG?download=1"})
+    assert _matches_href("figure1.jpg", {"figure1"})
+    assert not _matches_href("", {""})
+
+def test_declared_figure_is_classified_and_declared_supplement_wins():
+    assert classify_role("pone.0312714.g001.jpg", jats_figures={"pone.0312714.g001"}) == "figure"
+    assert classify_role("pone.0312714.g001.jpg", jats_figures={"pone.0312714.g002"}) == "unknown"
+    assert classify_role("pone.0312714.s001.jpg", jats_figures={"pone.0312714.s001"},
+                         jats_supplements={"pone.0312714.s001"}) == "supplement"
+
+
+def context(doi='10.1172/JCI126346',download='/articles/view/126346/sd/pdf/render/1'):
+    def get(url,**kw):
+        html=(f'<meta name="citation_doi" content="{doi}"><a href="/articles/view/126346/sd/1">Supplement</a>'
+              if url.endswith('/126346') else f'<a href="{download}">Download</a>')
+        return N(ok=True,text=html)
+    return N(http=N(get=get))
+
+def test_jci_lists_verified_article_download():
+    result=enumerate_jci(N(doi='10.1172/jci126346'),context())
+    assert len(result)==1
+    assert result[0].url=='https://www.jci.org/articles/view/126346/sd/pdf/render/1'
+    assert result[0].extra['article_doi_verified'] is True
+
+def test_wrong_article_and_cross_article_download_fail_closed():
+    with pytest.raises(RuntimeError,match='DOI'):
+        enumerate_jci(N(doi='10.1172/jci126346'),context(doi='10.1172/JCI999'))
+    with pytest.raises(RuntimeError,match='download'):
+        enumerate_jci(N(doi='10.1172/jci126346'),context(download='/articles/view/999/sd/pdf/render/1'))
+
+@pytest.mark.parametrize('extension',['xlsx','mp4'])
+def test_jci_article_owned_cdn_supplements(extension):
+    url=f'//dm5migu4zj3pb.cloudfront.net/manuscripts/126000/126346/JCI126346.sdt1.{extension}'
+    result=enumerate_jci(N(doi='10.1172/jci126346'),context(download=url))
+    assert result[0].name==f'JCI126346.sdt1.{extension}'
+    assert result[0].url.startswith('https://dm5migu4zj3pb.cloudfront.net/')
+
+@pytest.mark.parametrize('url',[
+ '//dm5migu4zj3pb.cloudfront.net/manuscripts/126000/999/JCI126346.sdt1.xlsx',
+ '//dm5migu4zj3pb.cloudfront.net/manuscripts/126000/126346/JCI999.sdt1.xlsx',
+ '//unrelated.example/manuscripts/126000/126346/JCI126346.sdt1.xlsx',
+])
+def test_jci_cdn_requires_article_identity(url):
+    with pytest.raises(RuntimeError,match='download'):
+        enumerate_jci(N(doi='10.1172/jci126346'),context(download=url))

@@ -175,3 +175,12 @@ def test_known_gap_js_shell_with_correct_metadata_is_not_yet_caught():
     ).encode("utf-8")
     result = validate_t2(content, doi="10.1002/jnr.24072")
     assert not result.ok, "if this now passes, the gap above may be fixed -- update the docstring"
+
+
+def test_js_shell_does_not_pass_as_full_text():
+    page = (b"<html><head><script>" + b"var x = 1;" * 1000 + b"</script>"
+            b"<style>" + b"p{color:red}" * 200 + b"</style></head>"
+            b"<body><p>short</p><table><tr><td>1</td></tr></table></body></html>")
+    result = validate_t2(page)
+    assert not result.ok
+    assert result.n_chars < 50

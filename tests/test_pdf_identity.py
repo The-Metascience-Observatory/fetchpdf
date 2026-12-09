@@ -21,6 +21,7 @@ from fetchpdf.retrieval.pdf_identity import (
     WRONG,
     verify_pdf_identity,
 )
+import fetchpdf.fetchpdf as fpd
 
 TITLE = ("The maternal diet index in pregnancy is associated with offspring "
          "allergic diseases: the Healthy Start study")
@@ -800,3 +801,123 @@ def test_pdf_text_reads_from_the_end(tmp_path):
     path = _pdf(tmp_path, "three.pdf", ["first page"] * 52 + ["middle"] * 52 + ["last page"])
     tail = pdf_text(path, max_pages=1, min_chars=1, from_end=True)
     assert "last page" in tail and "first page" not in tail and "middle" not in tail
+
+
+LOGIN_WALL = b"<!DOCTYPE html><html><body>Please sign in</body></html>"
+
+def _serve(body):
+    def fake_try_download(url, save_path, verbose=False):
+        with open(save_path, "wb") as f:
+            f.write(body)
+        return True
+    return fake_try_download
+
+class _PdfLanding:
+    status_code = 200
+    url = "https://p.example/landing"
+
+    def __init__(self, body):
+        self.content = body
+        self.headers = {"content-type": "application/pdf"}
+
+
+class TestEveryChainDownloadIsJudged:
+    @pytest.fixture(autouse=True)
+    def _quiet(self, monkeypatch):
+        monkeypatch.setattr(fpd, "_print_yellow_warning", lambda *a, **k: None)
+        monkeypatch.setattr(fpd, "_REJECTED_URLS", type(fpd._REJECTED_URLS)(set))
+
+    def test_download_and_accept_discards_a_wall_and_remembers_it(self, tmp_path, monkeypatch):
+        calls = []
+        monkeypatch.setattr(fpd, "try_download",
+                            lambda url, path, verbose=False: calls.append(url) or _serve(LOGIN_WALL)(url, path))
+        save = tmp_path / "10.1--x.pdf"
+
+        assert not fpd._download_and_accept("https://p.example/a.pdf", str(save), "10.1/x")
+        assert not save.exists()
+        # Refused once, not fetched again for the same record.
+        assert not fpd._download_and_accept("https://p.example/a.pdf", str(save), "10.1/x")
+        assert calls == ["https://p.example/a.pdf"]
+
+    def test_pmid_only_record_gets_the_file_check_without_a_crossref_lookup(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(fpd, "_title_for",
+                            lambda *a, **k: pytest.fail("no title lookup for a PMID"))
+        save = tmp_path / "123.pdf"
+        save.write_bytes(b"%PDF-1.7 whatever")
+        assert fpd._accept_downloaded_pdf(str(save), "pmid:123", "https://p.example/a")
+
+    def test_datacite_route_refuses_a_login_wall(self, tmp_path, monkeypatch):
+        class Response:
+            status_code = 200
+
+            def json(self):
+                return {"data": {"attributes": {"url": "https://repo.example/item.pdf"}}}
+
+        monkeypatch.setattr(fpd.requests, "get", lambda *a, **k: Response())
+        monkeypatch.setattr(fpd, "try_download", _serve(LOGIN_WALL))
+        save = tmp_path / "rec.pdf"
+        assert not fpd.try_datacite_fallback.__wrapped__("10.5281/zenodo.1", str(save))
+        assert not save.exists()
+
+    def test_datacite_candidates_skip_other_works(self):
+        urls = fpd._collect_datacite_candidate_urls({"relatedIdentifiers": [
+            {"relationType": "IsCitedBy", "relatedIdentifier": "https://other.example/citing"},
+            {"relationType": "References", "relatedIdentifier": "https://other.example/cited"},
+            {"relationType": "IsSupplementTo", "relatedIdentifier": "https://other.example/parent"},
+            {"relationType": "IsVersionOf", "relatedIdentifier": "https://self.example/v1"},
+            {"relationType": "IsIdenticalTo", "relatedIdentifier": "https://self.example/copy"},
+        ]})
+        assert urls == ["https://self.example/v1", "https://self.example/copy"]
+
+    def test_landing_that_is_a_pdf_is_judged(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(fpd.requests, "get", lambda *a, **k: _PdfLanding(LOGIN_WALL))
+        save = tmp_path / "rec.pdf"
+        assert not fpd.try_landing_page_pdf_fallback.__wrapped__(
+            "10.1/x", "https://p.example/landing", str(save))
+        assert not save.exists()
+        assert not (tmp_path / "rec.pdf.part").exists()
+
+    def test_landing_that_is_this_papers_pdf_is_kept(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(fpd.requests, "get", lambda *a, **k: _PdfLanding(b"%PDF-1.7 body"))
+        monkeypatch.setattr(fpd, "_accept_downloaded_pdf", lambda *a, **k: True)
+        save = tmp_path / "rec.pdf"
+        assert fpd.try_landing_page_pdf_fallback.__wrapped__(
+            "10.1/x", "https://p.example/landing", str(save))
+        assert save.read_bytes() == b"%PDF-1.7 body"
+        assert not (tmp_path / "rec.pdf.part").exists()
+
+
+class _Stream:
+    def __init__(self, chunks, fail=False):
+        self._chunks, self._fail = chunks, fail
+
+    def iter_content(self, n=8192):
+        yield from self._chunks
+        if self._fail:
+            raise ConnectionError("cut off")
+
+def test_interrupted_stream_leaves_no_partial_pdf(tmp_path):
+    save = str(tmp_path / "rec.pdf")
+    with pytest.raises(ConnectionError):
+        fpd._stream_pdf_to(_Stream([b"%PDF-1.4 ", b"x" * 100], fail=True),
+                           save, "https://p.example/a.pdf", require_magic=False)
+    assert not os.path.exists(save)
+    assert not os.path.exists(save + ".part")
+
+def test_octet_stream_without_magic_writes_nothing(tmp_path):
+    save = str(tmp_path / "rec.pdf")
+    assert not fpd._stream_pdf_to(_Stream([b"PK\x03\x04zip"]), save,
+                                  "https://p.example/a", require_magic=True)
+    assert not os.path.exists(save)
+
+def test_html_saved_as_pdf_is_discarded(tmp_path, monkeypatch):
+    monkeypatch.setattr(fpd, "_print_yellow_warning", lambda *a, **k: None)
+    save = tmp_path / "rec.pdf"
+    save.write_bytes(b"<!DOCTYPE html><html>Please sign in</html>")
+    assert not fpd._accept_downloaded_pdf(str(save), "10.1/x", "https://p.example/a")
+    assert not save.exists()
+
+def test_xml_at_xml_path_is_still_accepted(tmp_path):
+    save = tmp_path / "rec.xml"
+    save.write_bytes(b"<article/>")
+    assert fpd._accept_downloaded_pdf(str(save), "10.1/x")

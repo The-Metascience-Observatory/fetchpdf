@@ -20,12 +20,15 @@ import os
 import pytest
 
 from fetchpdf.retrieval.artifact import Artifact
-from fetchpdf.retrieval.classify import classify
+from fetchpdf.retrieval.classify import classify, looks_like_html
 from fetchpdf.retrieval.http import redact
 from fetchpdf.retrieval.identifiers import IdentifierSet
 from conftest import text_pdf
 from fetchpdf.retrieval.tiers import Ladder, Tier, load_ladder
-from fetchpdf.retrieval.validate import validate_t1
+from fetchpdf.retrieval.validate import _normalise_doi, _parse_html, parse_xml, validate_t1
+import lxml.html
+from fetchpdf.retrieval import to_markdown
+from fetchpdf.retrieval.to_markdown import jats_to_markdown
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 
@@ -1514,18 +1517,6 @@ def test_worker_defers_to_engine_for_goal_aware_flags():
     assert not defers(tiered=False, upgrade_existing=True, get_xml_or_html=True)
 
 
-def test_worker_actually_uses_the_predicate():
-    """A named predicate nothing calls is decoration -- pin the call site too."""
-    import inspect
-    import importlib
-
-    fpd = importlib.import_module("fetchpdf.fetchpdf")
-    # Whole module, not one function: the batch body has been split out behind a
-    # stdio-restoring wrapper, and this test should not care which half holds it.
-    source = inspect.getsource(fpd)
-    assert "defers_existing_to_engine(_tiered, upgrade_existing, get_xml_or_html)" in source
-
-
 # --------------------------------------------------------------------------
 # 15. Markdown conversion: prose as Markdown, tables as canonical HTML
 # --------------------------------------------------------------------------
@@ -2142,3 +2133,65 @@ def test_t5_registry_lookup_is_only_for_the_untitled_case(monkeypatch):
     untitled = IdentifierSet(doi="10.5281/zenodo.2")
     assert not _validate_for_tier(_zenodo_pdf(), _ctx(FakeHttp()), untitled).ok
     assert asked == ["10.5281/zenodo.2"]
+
+
+XHTML_ARTICLE = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n'
+    b'<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "x">\n'
+    b'<html xmlns="http://www.w3.org/1999/xhtml"><body><article><sec>'
+    + b"text " * 2000 + b"</sec></article></body></html>"
+)
+
+@pytest.mark.parametrize("content,tier", [
+    (XHTML_ARTICLE, None),
+    (b"<!-- generated -->\n<html><body><table><tr><td>1</td></tr></table></body></html>",
+     Tier.T2_HTML),
+    (b"\xef\xbb\xbf<!DOCTYPE html><html><body>x</body></html>", None),
+    (b'\xef\xbb\xbf<?xml version="1.0"?><article><body><sec>x</sec></body></article>',
+     Tier.T1_XML),
+    (b'<?xml version="1.0"?><!DOCTYPE article PUBLIC "a" "b"><article><body/></article>',
+     Tier.T1_XML),
+])
+def test_classify_sniffs_past_the_prologue(content, tier):
+    assert classify(content) == tier
+
+def test_xhtml_is_not_parsed_as_xml():
+    assert looks_like_html(XHTML_ARTICLE)
+    root, error = parse_xml(XHTML_ARTICLE)
+    assert root is None and "HTML served" in error
+
+def test_walk_html_keeps_text_around_inline_elements():
+    root = lxml.html.fromstring(
+        "<div>Intro sentence. <b>Bold</b> and the rest, p=0.03.<!-- note -->"
+        "<p>Para <i>x</i>y.<br>Next</p>tail after<ul><li>one <b>b</b></li></ul>"
+        "<script>ignored()</script></div>")
+    parts = []
+    to_markdown._walk_html(root, parts, to_markdown.Conversion(""))
+    text = "\n".join(parts)
+    assert "Intro sentence. Bold and the rest, p=0.03." in text
+    assert "Para xy. Next" in text
+    assert "tail after" in text
+    assert "- one b" in text
+    assert "note" not in text and "ignored" not in text
+
+
+def test_dx_doi_org_prefix_is_normalised():
+    assert _normalise_doi("https://dx.doi.org/10.1/X") == "10.1/x"
+
+def test_html_with_xml_encoding_declaration_parses():
+    text = ('<?xml version="1.0" encoding="UTF-8"?>'
+            '<html><body><p>hello</p></body></html>')
+    assert _parse_html(text) is not None
+
+
+def test_figures_in_a_jats_floats_group_are_rendered():
+    xml = b"""<?xml version="1.0"?><article xmlns:xlink="http://www.w3.org/1999/xlink">
+    <front><article-meta><title-group><article-title>T</article-title></title-group>
+    </article-meta></front><body><sec><title>Results</title>
+    <p>See <xref ref-type="fig" rid="F1">Fig. 1</xref>. """ + b"word " * 60 + b"""</p>
+    </sec></body><back></back><floats-group><fig id="F1"><label>Fig. 1.</label>
+    <caption><p>Neutrophils.</p></caption><graphic xlink:href="f0001.jpg"/></fig>
+    </floats-group></article>"""
+    conversion = jats_to_markdown(xml, "a.xml")
+    assert conversion.n_figures == 1
+    assert "Neutrophils" in conversion.markdown

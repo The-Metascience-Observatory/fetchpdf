@@ -13,6 +13,8 @@ import pytest
 from fetchpdf.retrieval import supplement_graph as graph
 from fetchpdf.retrieval import supplement_repos as repos
 from fetchpdf.retrieval.supplement_index import ROLE_SUPPLEMENT, enumerate_figshare
+from fetchpdf.retrieval.supplement_index import osf_id_from_doi
+from fetchpdf.retrieval import supplement_graph
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "repos")
 
@@ -417,3 +419,23 @@ def test_enumerators_never_raise_into_the_supplementary_pass(enumerator, doi):
     assert enumerator(ids(doi), ctx) == []
     assert enumerator(ids(doi), context(Http())) == []        # every request 404s
     assert enumerator(ids(""), context(Http())) == []
+
+
+@pytest.mark.parametrize("doi,expected", [
+    ("10.17605/osf.io/abcde", "abcde"),
+    ("10.31234/osf.io/8r9p7", "8r9p7"),
+    ("10.17605/abcde", "abcde"),
+    ("10.2307/40001", None),
+    ("10.1037/a0012", None),
+    (None, None),
+])
+def test_osf_id_from_doi(doi, expected):
+    assert osf_id_from_doi(doi) == expected
+
+
+def test_mixed_case_dataverse_doi_routes():
+    # Real Dataverse DOIs are written 10.7910/DVN/XXXX; routing compared the
+    # un-lowercased DOI against "10.7910/dvn" and dropped them.
+    assert supplement_graph._repo_provider("10.7910/DVN/ABCDEF") == "dataverse_files"
+    assert supplement_graph._has_repo_enumerator("10.7910/DVN/ABCDEF")
+    assert supplement_graph._repo_provider("10.1000/not-a-deposit") is None

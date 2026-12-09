@@ -24,6 +24,8 @@ from fetchpdf.fetchpdf import (
     migrate_legacy_folders,
     safe_filename_to_doi_variants,
 )
+import os
+from fetchpdf import fetchpdf as fpd
 
 
 # ---------------------------------------------------------------------------
@@ -258,3 +260,43 @@ def test_migrate_ignores_non_safe_dirs(tmp_path: Path):
 
     # No legacy folders at all -> no actions recorded.
     assert actions == []
+
+
+def test_an_xml_fallback_moves_into_its_own_folder_with_its_siblings(tmp_path):
+    stem = "10.1126--x.1"
+    for suffix in (".xml", ".provenance.json"):
+        (tmp_path / (stem + suffix)).write_text("x")
+    other = tmp_path / "10.1126--x.10.xml"      # another record sharing the prefix
+    other.write_text("y")
+    save_path = str(tmp_path / f"{stem}.pdf")
+
+    result, new_save = fpd._move_xml_fallback_to_own_folder(
+        str(tmp_path / f"{stem}.xml"), save_path)
+
+    folder = tmp_path / stem
+    assert new_save == str(folder / f"{stem}.pdf")
+    assert result == str(folder / f"{stem}.xml") and os.path.exists(result)
+    assert (folder / f"{stem}.provenance.json").exists()
+    assert not (tmp_path / f"{stem}.xml").exists()
+    assert other.exists()
+
+def test_a_record_already_in_its_folder_is_left_alone(tmp_path):
+    folder = tmp_path / "10.1126--x.1"
+    folder.mkdir()
+    (folder / "10.1126--x.1.xml").write_text("x")
+    save_path = str(folder / "10.1126--x.1.pdf")
+    xml = str(folder / "10.1126--x.1.xml")
+    assert fpd._move_xml_fallback_to_own_folder(xml, save_path) == (xml, save_path)
+
+def test_a_flat_rerun_finds_the_filed_xml(tmp_path):
+    flat = str(tmp_path / "10.1126--x.1.pdf")
+    assert fpd._xml_fallback_save_path(flat) == flat
+    (tmp_path / "10.1126--x.1").mkdir()
+    (tmp_path / "10.1126--x.1" / "10.1126--x.1.xml").write_text("x")
+    assert fpd._xml_fallback_save_path(flat) == str(tmp_path / "10.1126--x.1" / "10.1126--x.1.pdf")
+
+def test_only_an_untiered_xml_result_is_a_fallback():
+    assert fpd._is_xml_fallback("a/b.xml", tiered=False)
+    assert not fpd._is_xml_fallback("a/b.xml", tiered=True)
+    assert not fpd._is_xml_fallback("a/b.pdf", tiered=False)
+    assert not fpd._is_xml_fallback(None, tiered=False)

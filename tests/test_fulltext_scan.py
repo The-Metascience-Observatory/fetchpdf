@@ -252,3 +252,10 @@ def test_osf_preprints_prefix_is_refused_like_psyarxiv():
     text = ("Bahrami MA (2023) Some paper title. OSF "
             "https://doi.org/10.31219/osf.io/k268q\n")
     assert _verdict(text) == REFUSE
+
+
+def test_github_ident_drops_sentence_period_and_keeps_github_io():
+    found = {c.ident for c in scan_text(
+        "Code: github.com/owner/repo. Site: github.com/owner/name.github.io")}
+    assert "owner/repo" in found
+    assert "owner/name.github.io" in found

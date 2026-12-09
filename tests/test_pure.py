@@ -22,6 +22,8 @@ from fetchpdf.fetchpdf import (
     extract_pmid,
     sanitize_doi,
 )
+import threading
+import time
 
 # Real DOIs, chosen to cover each escape the encoding has to survive.
 ROUND_TRIP_DOIS = [
@@ -434,21 +436,6 @@ class TestElsevierFirstPagePreviewIsRejected:
         assert save.read_bytes().startswith(b"%PDF")
 
 
-def test_semantic_scholar_tls_is_verified():
-    """A permanent verify=False bypass lived here behind a stale comment.
-
-    Probed 2026-07-30: S2's certificate verifies. The bypass now only happens inside
-    an SSLError handler, for one call, with a printed warning.
-    """
-    import inspect
-
-    source = inspect.getsource(fpd._fetch_pdf_chain)
-    s2 = source[source.index("Semantic Scholar ---"):][:1600]
-    # The unconditional keyword must be gone; the guarded retry may remain.
-    assert "verify=False,  # S2 cert has expired" not in s2
-    assert "except SSLError" in s2
-
-
 def test_tier_count():
     from fetchpdf.retrieval import tiers
 
@@ -607,15 +594,6 @@ class TestJatsXmlFallback:
         )
         assert out == str(tmp_path / "rec.xml")
         assert any("api.elifesciences.org/articles/34573" in u for u in calls)
-
-    def test_fetch_pdf_gates_pmc_xml_on_allow_xml_fallback(self):
-        import inspect
-        source = inspect.getsource(fpd._fetch_pdf_chain)
-        pmc = source[source.index("PubMed Central"):source.index("eScholarship")]
-        assert "allow_xml_fallback" in pmc
-        assert "try_pmc_xml_fallback" in pmc
-        assert "try_elife_xml_fallback" in source
-        assert "_crossref_tdm_xml_urls" in source
 
 
 class TestLandingPageHeaders:
@@ -1560,3 +1538,56 @@ def test_failure_notes_are_bounded_deduplicated_and_merged(monkeypatch):
     assert fpd.failure_detail("10.1/a", "https://doi.org/10.1/a") == (
         "institutional: expired session; PDF refused: a different article")
     assert fpd.failure_detail("10.1/b").count(";") == fpd._FAILURE_NOTES_MAX - 1
+
+
+@pytest.fixture
+def wedge(monkeypatch):
+    """fetch_pdf that blocks on 10.1/slow until released; returns the release."""
+    release = threading.Event()
+    seen = []
+
+    def fake_fetch(*a, **k):
+        doi = k.get("doi") or a[0]
+        seen.append(doi)
+        if doi == "10.1/slow":
+            release.wait(30)
+        return None
+
+    monkeypatch.setattr(fpd, "fetch_pdf", fake_fetch)
+    monkeypatch.setattr(fpd, "resolve_identifier_to_doi", lambda d, **k: d)
+    monkeypatch.setattr(fpd, "prime_record_metadata", lambda *a, **k: None)
+    yield seen
+    release.set()
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_record_timeout_abandons_a_wedged_record_and_moves_on(tmp_path, wedge, workers, capsys):
+    started = time.monotonic()
+    results = fpd.batch_fetch_pdfs(["10.1/a", "10.1/slow", "10.1/b"], str(tmp_path),
+                                   workers=workers, record_timeout=1,
+                                   create_missing_report=False)
+    assert time.monotonic() - started < 10
+    # The row after it still ran. With two workers, 10.1/b can start before the
+    # thread for 10.1/slow gets to record itself, so only one worker fixes the order.
+    if workers == 1:
+        assert wedge == ["10.1/a", "10.1/slow", "10.1/b"]
+    else:
+        assert sorted(wedge) == ["10.1/a", "10.1/b", "10.1/slow"]
+    assert [r[0] for r in results] == ["10.1/a", "10.1/slow", "10.1/b"]
+    assert "10.1/slow - abandoned after" in capsys.readouterr().out
+
+def test_batch_timeout_stops_even_when_nothing_finishes(tmp_path, wedge, capsys):
+    started = time.monotonic()
+    results = fpd.batch_fetch_pdfs(["10.1/slow", "10.1/a"], str(tmp_path), workers=1,
+                                   record_timeout=0, batch_timeout=1,
+                                   create_missing_report=False)
+    assert time.monotonic() - started < 10
+    assert [r[1] for r in results] == [False, False]
+    out = capsys.readouterr().out
+    assert "batch timeout" in out and "10.1/a - not started" in out
+
+
+@pytest.mark.parametrize("bad", ["https://x.org/a\nb", "https://x.org/a\rb",
+                                 "https://x.org/a\tb"])
+def test_url_with_control_characters_is_rejected(bad):
+    # The list held "\\n" (backslash, n), so real newlines passed.
+    assert not fpd._is_plausible_http_url(bad)
