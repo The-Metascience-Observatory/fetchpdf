@@ -1,6 +1,6 @@
 # fetchpdf
 
-A comprehensive Python package to download academic papers (PDFs) from DOIs (or PMIDs resolved to DOIs) using multiple fallback sources.
+A comprehensive Python-based command line tool for downloading academic papers, supplementary files, and linked datasets from a DOI or PMID, using multiple fallback sources.
 
 
 ## Table of Contents
@@ -38,8 +38,8 @@ A comprehensive Python package to download academic papers (PDFs) from DOIs (or 
   - Google Scholar via SerpApi (optional)
 
 - 🔄 **Smart Fallback**: If one source fails, automatically tries the next
-- 🧬 **[Format Prioritization](#format-prioritized-retrieval)**: `--prioritize-xml` prefers structured full text (JATS/TEI) over PDF
-- 📎 **[Supplementary Material](#supplementary-material)**: `--pull-supplementary` fetches every supplementary file alongside the paper
+- 🧬 **[Format Prioritization](#format-prioritized-retrieval)**: `--prioritize-xml` prefers structured full text (JATS/TEI) over PDF, for LLMs/AI
+- 📎 **[Supplementary Material](#supplementary-material)**: `--pull-supplementary` tries to pull all supplementary files alongside the paper
 - 🖼️ **[Figure Images](#figure-images)**: `--pull-figures` fetches the article's published figures from PMC (or the Elsevier object API) with a manifest of labels, captions and hashes
 - 🖨️ **[XML to HTML / PDF](#rendering-the-xml-as-html-or-pdf)**: `--generate-html-from-xml` / `--generate-pdf-from-xml` render a retrieved XML as one self-contained page, figures and tables embedded
 - 🔗 **[Linked Datasets & Code](#linked-datasets-and-code-stem_linked_artifactsjson)**: the same pass discovers each paper's external datasets/software via ScholeXplorer, Europe PMC and DataCite, downloads ownership-confirmed deposits from figshare/Zenodo/OSF/Dryad/Dataverse, and records every link in a sidecar
@@ -64,19 +64,17 @@ pip install -e .
 
 ### Optional: Install Playwright and Chromium for Browser Automation
 
-Install Playwright and Chromium to enable additional browser-based scrapers. They are used automatically once Playwright is installed (pass `--no-playwright` to skip them). The scrapers are for SSRN, OSF (if direct download fails), Wiley 10.1111/ DOIs, HTML table retrieval (second route), and Atypon supplementary material (PNAS, Science, SAGE, T&F, Annual Reviews).
+Install Playwright and Chromium to enable additional browser-based scrapers. They are used automatically once Playwright is installed (pass `--no-playwright` to skip them). This is most important to have for downloading Atypon supplementary material (PNAS, Science, SAGE, T&F, Annual Reviews), but may also help for SSRN, OSF, Wiley, and HTML table retrieval (second route).
 
 ```bash
 pip install -e ".[browser]"   # or: pip install playwright
 playwright install chromium
 ```
 
-In practice this is not very useful. 
-
 ### Optional extras
 
 ```bash
-pip install 'fetchpdf[better-text-images]'   # PyMuPDF: a faster PDF text engine (pypdf is always installed), plus --extract-images and fetchpdf-images
+pip install 'fetchpdf[better-text-images]'   # PyMuPDF: a faster PDF text engine (pypdf is always installed), and necessary for --extract-images and fetchpdf-images
 ```
 
 ### Configuration: `.env.local`
