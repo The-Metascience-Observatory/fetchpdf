@@ -1,24 +1,63 @@
 """Shared pytest configuration.
 
-The suite is offline and CPU-bound, so it parallelizes cleanly; `-n auto` is
-set in pyproject.toml and the hook below decides what "auto" means.
+The suite is offline -- enforced below -- and CPU-bound, so it parallelizes
+cleanly; `-n auto` is set in pyproject.toml and the hook below decides what
+"auto" means.
 """
 
 import os
+import socket
+import time
 
 import pytest
+
+_LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+_getaddrinfo = socket.getaddrinfo
+
+
+def _offline_getaddrinfo(host, *args, **kwargs):
+    """Refuse every non-loopback lookup: a test that reaches a live API is slow,
+    flaky and not testing our code. Failing at DNS is instant, where a blocked
+    connect would still wait out each source's retry backoff."""
+    if host not in _LOOPBACK:
+        raise socket.gaierror(f"network disabled in tests: {host}")
+    return _getaddrinfo(host, *args, **kwargs)
+
+
+socket.getaddrinfo = _offline_getaddrinfo
+
+
+class _NoWaitTime:
+    """The `time` module, minus the waiting. Every sleep in the modules below
+    is a retry backoff or a politeness delay, which offline is pure wall-clock."""
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    @staticmethod
+    def sleep(_seconds):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _no_retry_waits(monkeypatch):
+    import fetchpdf.fetchpdf as fpd
+    import fetchpdf.retrieval.http as http
+
+    for module in (fpd, http):
+        monkeypatch.setattr(module, "time", _NoWaitTime())
 
 
 # optionalhook: without pytest-xdist installed this hook is unknown, and pytest
 # would refuse to start rather than run serially (`-o addopts=""`).
 @pytest.hookimpl(optionalhook=True)
 def pytest_xdist_auto_num_workers(config):
-    """min(8, cores-1) workers: leave one core for the rest of the machine,
-    and stop at 8 -- past that, worker startup outweighs a 400-test suite.
+    """min(12, cores-1) workers: leave one core for the rest of the machine,
+    and stop at 12 -- measured, more workers only add startup time.
 
     (An explicit -n or PYTEST_XDIST_AUTO_NUM_WORKERS still wins over this.)
     """
-    return max(1, min(8, (os.cpu_count() or 2) - 1))
+    return max(1, min(12, (os.cpu_count() or 2) - 1))
 
 
 #: A PDF that is actually a PDF. The engine now checks that a retrieved PDF is

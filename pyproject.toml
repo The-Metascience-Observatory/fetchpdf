@@ -100,7 +100,7 @@ version = {attr = "fetchpdf.__version__"}
 
 [tool.pytest.ini_options]
 # "auto" defers to pytest_xdist_auto_num_workers in tests/conftest.py, which
-# caps the count at min(8, cores-1). The cap cannot live here: addopts is
+# caps the count at min(12, cores-1). The cap cannot live here: addopts is
 # static text, and xdist has no expression syntax for worker counts.
 #
 # -p no:hydra_pytest: hydra-core 1.0.x registers a pytest plugin that crashes on

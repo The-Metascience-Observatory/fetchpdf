@@ -1239,6 +1239,7 @@ class TestCrossrefUnderParallelLoad:
         from fetchpdf.retrieval.ratelimit import TokenBucket
 
         bucket = TokenBucket(rate=10_000, burst=10_000)
+        monkeypatch.setattr(bucket, "penalize", lambda seconds: None)
         monkeypatch.setattr(fpd, "_crossref_bucket", lambda: bucket)
         self.bucket = bucket
 
