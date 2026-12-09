@@ -106,9 +106,6 @@ SCOPUS_API_KEY=your_scopus_key              # Scopus abstract lookup during iden
 
 # Optional — only for --fetch-everything --llm-backend openrouter
 OPENROUTER_API_KEY=your_openrouter_key      # the retrieval agent's second backend
-
-# Required by fetchpdf-pubpeer — PubPeer rejects keyless requests
-PUBPEER_DEVKEY=your_pubpeer_key
 ```
 
 **OpenAlex full-text PDFs (paid, asked first).** When a run ends with papers it
@@ -283,7 +280,6 @@ To collect supplements for one record you already have on disk, call
 | `fetchpdf-render ./out --pdf` | Render article XML already on disk to `{stem}_from_xml.html` (default) and/or `{stem}_from_xml.pdf`; `--fetch-figures` runs the figures pass first. Walks subfolders (`pip install 'fetchpdf[render]'`, plus `[browser]` for `--pdf`) |
 | `fetchpdf-images` | Dump the original embedded image bitstreams from PDFs already on disk (`pip install 'fetchpdf[better-text-images]'`) |
 | `fetchpdf-verify` | Offline check that supplementary files on disk still match the hashes their `_supplementary_info.json` manifests recorded |
-| `fetchpdf-pubpeer` | Capture a dated record of a paper's PubPeer comments (an empty record when there are none). DOIs only; needs `PUBPEER_DEVKEY` |
 
 
 ## Usage Examples
