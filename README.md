@@ -20,7 +20,6 @@ A comprehensive Python package to download academic papers (PDFs) from DOIs (or 
 - [Calling fetchpdf from a script or an agent](#calling-fetchpdf-from-a-script-or-an-agent) — `--json`
 - [Download Sources](#download-sources-in-order-of-priority)
 - [Requirements](#requirements)
-- [Troubleshooting](#troubleshooting)
 - [Ethical Considerations](#ethical-considerations)
 
 ## Features
@@ -1272,10 +1271,6 @@ turns this off. Each tier ends with a Europe PMC render-repository rung
 (`epmc_repo_xml`, `epmc_transform_html`), so a non-OA record that Europe PMC
 still displays comes back as JATS.
 
----
-
-**Total: 18 standard steps + 5 special handlers**, plus opt-in institutional access after Unpaywall.
-
 ## Requirements
 
 - Python 3.10+
@@ -1283,15 +1278,6 @@ still displays comes back as JATS.
 - pypdf (every retrieved PDF is identity-checked, so a PDF text engine is required)
 
 Playwright is optional (the `browser` extra; see [Installation](#optional-install-playwright-and-chromium-for-browser-automation)). Optional extras are listed under [Optional extras](#optional-extras).
-
-## Troubleshooting
-
-### Rate Limiting
-
-If you're downloading many papers, consider:
-- Increasing the `delay` parameter (e.g., `delay=1.0`)
-- Using the batch downloader with controlled parallelism
-
 
 ## Ethical Considerations
 
@@ -1307,4 +1293,3 @@ Please respect copyright laws and publisher terms of service in your jurisdictio
 
 This package aggregates access to multiple open academic resources. Thanks to:
 - OpenAlex, Unpaywall, Crossref, PubMed Central, Semantic Scholar, and other open science initiatives
-- The Playwright team for browser automation tools
