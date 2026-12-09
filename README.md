@@ -44,7 +44,7 @@ A comprehensive Python package to download academic papers (PDFs) from DOIs (or 
 - 🖨️ **[XML to HTML / PDF](#rendering-the-xml-as-html-or-pdf)**: `--generate-html-from-xml` / `--generate-pdf-from-xml` render a retrieved XML as one self-contained page, figures and tables embedded
 - 🔗 **[Linked Datasets & Code](#linked-datasets-and-code-stem_linked_artifactsjson)**: the same pass discovers each paper's external datasets/software via ScholeXplorer, Europe PMC and DataCite, downloads ownership-confirmed deposits from figshare/Zenodo/OSF/Dryad/Dataverse, and records every link in a sidecar
 - 🤖 **[LLM-assisted retrieval](#--fetch-everything-the-second-layer)**: `--fetch-everything` adds a second layer — a model reads the paper itself and goes after the SI and datasets the APIs missed
-- 🔐 **[Institutional access](#institutional-access-via-cookies-ie-using-your-librarys-subscriptions)** (opt-in): a one-time `fetchpdf fetchcookies` lets fetchpdf download papers your library subscribes to
+- 🔐 **[Institutional access](#institutional-access-via-cookies-ie-using-your-librarys-subscriptions)** (opt-in): `fetchpdf fetchcookies` lets fetchpdf download papers your library subscribes to
 - 🚀 **Batch Processing**: Process multiple DOIs/PMIDs from CSV files or lists
 - ⚡ **Parallel Execution**: Download multiple papers simultaneously with configurable workers
 
@@ -122,12 +122,9 @@ first; `more` lists the rest), and you pick which journals to take them from,
 e.g. `1,3,5-7`, or press Enter for any. `q` or Ctrl+C there buys nothing.
 
 The credit is the key's free daily allowance ($1/day, reset at midnight UTC)
-plus any prepaid balance, read from OpenAlex's free `/rate-limit` endpoint. When
-it covers only some of the papers, only those are offered. Each PDF goes through
-the same identity check as every other source, and recovered papers leave
-`failed_dois.csv`. Pipes, cron and `--json` runs print the counts and buy
-nothing; `--cookies-only`, `--abstract-only` and the XML-only modes skip it.
-Without `OPENALEXAPIKEY` the run only says how many are available.
+plus any prepaid balance, read from OpenAlex's free `/rate-limit` endpoint.
+Non-interactive runs never buy; see
+[details](docs/retrieval.md#openalex-paid-full-text-pdfs).
 
 To go straight to that question without running retrieval at all, pass
 `--skip-to-openalex`. It leaves out records that already have a PDF in the
@@ -173,8 +170,8 @@ fetchpdf '10.1002/(SICI)1521-3773(19981116)37:21<2922::AID-ANIE2922>3.0.CO;2-1, 
 #   ...but single-quote any list holding ( ) < > ; -- the shell would read them as syntax
 ```
 
-**At a university?** Run `fetchpdf fetchcookies` once and fetchpdf will also fetch
-papers your library subscribes to. See
+**At a university?** Run `fetchpdf fetchcookies` and fetchpdf may be able to
+download additional papers from journals your library subscribes to. See
 [Institutional access](#institutional-access-via-cookies-ie-using-your-librarys-subscriptions).
 
 ### Getting more than the PDF
@@ -286,7 +283,7 @@ Batch runs write `missing_pdfs.html` to the output directory, adding a row as
 each record fails. Each failed record gets a row with its identifier, linked to
 doi.org or PubMed for a manual download, and the filename to save it under so a
 re-run picks it up. At the end of the run a second table lists
-[supplementary material and figures that could not be obtained](#refused-is-not-absent).
+[supplementary material and figures that could not be obtained](docs/supplementary.md#refused-is-not-absent).
 
 To disable the report:
 ```bash
@@ -366,7 +363,7 @@ PDFs it fetches only the missing structured half and re-downloads nothing.
 present but anchored to nothing, which yields confident, plausible, wrong
 arm-to-outcome assignments.
 
-### Markdown output
+### Converting XML and HTML to Markdown
 
 JATS conversion includes the abstract, body, labeled publication/history dates,
 author and funding notes, and back matter such as ethics statements, acknowledgments,
@@ -505,83 +502,12 @@ It works with or without `--prioritize-xml`, and it runs for records whose PDF i
 already on disk — so pointing it at a corpus you downloaded months ago collects
 the supplements for all of it without re-fetching a single paper.
 
-### The manifest is not optional reading
-
-Flat numbering discards the original filenames, so
-`{stem}_supplementary_info.json` is the only record of what `_4` actually is:
-
-```json
-{"index": 4, "filename": "..._supplementary_info_4.xls",
- "original_name": "pone.0000308.s004.xls", "label": "Table S1",
- "provider": "europepmc_supplements", "container": "PMC1817752_SupplementaryFiles.zip",
- "bytes": 42496, "sha256": "9f2c...", "role": "supplement"}
-```
-
-It also records what was *not* taken and why — `too-large` with the declared byte
-count, `duplicate-of` with the index it duplicates, `not-a-document` for a body
-that is not a plausible file, and `blocked` for a refusal or a bot-challenge page
-served as HTTP 200 ([below](#refused-is-not-absent)). "This record has no supplementary
-material" and "one 4 GB HDF5 was refused" are different facts, and the manifest is
-where they stay distinguishable.
-
-The manifest is also the skip signal: a second run over the same output directory
-costs zero HTTP requests. Delete a numbered file and the next run restores it *at
-its original index*, so removing `_2` never renumbers `_3`. Use
-`--refresh-supplementary` to re-enumerate and pick up newly deposited files.
-
-### Where the files come from
-
-Twenty routes, tried in a fixed order so the numbering is reproducible:
-
-| Route | Applies to |
-|---|---|
-| JATS `<supplementary-material>` | any PMC record — *classifies*, telling supplements from figures |
-| Europe PMC `supplementaryFiles` | any PMCID (asked with `includeInlineImage=no`, or it returns every figure too) |
-| PMC AWS Open Data | the PMC OA subset; declares size and md5 before transfer |
-| Elsevier object API | Elsevier DOIs — the only ScienceDirect route that needs no browser |
-| Springer / Nature ESM | `10.1038`, `10.1007`, `10.1186`, … |
-| PLOS | `10.1371` |
-| bioRxiv / medRxiv | `10.1101` |
-| APA supplemental | `10.1037` |
-| Figshare / Zenodo / OSF | repository DOIs, and datasets reached through link services |
-| DataCite reverse relations | any DOI — finds deposits whose own DataCite record claims the article through a supplement relation (`IsSupplementTo`, `IsPartOf`, `IsDescribedBy`, `IsDocumentedBy`, or the inverse `IsSupplementedBy` / `HasPart`); deposits that cite it, derive from it (`IsDerivedFrom`) or relate to it any other way are dropped unless their title is a "Data from: <article title>"-style match or, for Dryad, Dryad's own API names the article as the dataset's primary article. Reads up to 500 records and routes up to 100 deposits, one per deposit however many versions are registered. Figshare "journal contribution" items (publisher SI documents, typed `JournalArticle` in DataCite) are kept when they say `IsSupplementTo` the article |
-| Crossref component DOIs | publishers that register components |
-| JATS-declared URLs | absolute URLs the JATS itself declares (e.g. LWW permalinks, publisher Source Data links) — recovery of last resort. Read from the PMC copy or, with no PMCID, from a publisher `{stem}.xml` saved beside the record (e.g. by `--get-xml-and-pdf`); TEI and non-JATS XML are ignored |
-| OpenAIRE ScholeXplorer | any DOI — Scholix publication→dataset/software links |
-| Europe PMC datalinks | any PMID — text-mined accessions and data citations |
-| Full-text scan | deposits the paper names in its own prose — only under `--download-data-artifacts` |
-| Atypon publisher SI | PNAS, Science, Annual Reviews, SAGE, T&F — only when Europe PMC withholds the SI or the record has no PMCID; drives a headed browser, so it needs Playwright, Chromium and a display (or Xvfb) |
-| Internet Archive (Wayback Machine) | Last-ditch fallback for publisher-hosted SI (Atypon hosts incl. SAGE, INFORMS, AOM, PNAS; Elsevier `ars.els-cdn.com` mmc files; supp.apa.org): asks the Archive's open CDX index for captures under the article's supplement URLs and downloads the archived copy. Runs only when no publisher-supplement provider listed anything; an Archive outage is reported as `blocked`, not as "none found" |
-| LLM retrieval agent | only under [`--fetch-everything`](#--fetch-everything-the-second-layer) or `--llm-agent-retrieval` |
-| JCI | `10.1172/jci…` |
-
-Wiley, ACS and MDPI serve HTTP 403 to plain requests and are not yet covered;
-arXiv ancillary files are not yet covered either. Dryad (`10.5061`) and Harvard
-Dataverse (`10.7910/DVN`) deposits are reached through the link services rather
-than as top-level providers.
-
-### Refused is not absent
-
-A 401, 403 or 429, or a bot-challenge page served with a 200, says **nothing**
-about whether the file exists. Those are recorded as `"reason": "blocked"` with
-the URL that produced them, never as a download failure and never left to fall
-through to `none_found` — Atypon returns 403 for
-`/doi/suppl/10.1161/STROKEAHA.111.628537` while a browser fetches the file in
-seconds, and that record used to come out of a run as "nothing published".
-
-Blocked records appear in `missing_pdfs.html` with the URL to open, because the
-fix is a person and not a retry:
-
-```
-Missing supplementary material and figures — 2026-09-07 12:00
-[CLICK-THROUGH]  10.1161/strokeaha.111.628537  partial  —  fetch by hand
-```
-
-429 keeps its retries — transience is read off the status, which is where
-"later" is actually written — and 404 stays a plain download failure, because
-that one *is* an answer about the file. Old manifests are healed on the next
-run: a 403 recorded before this distinction existed is reclassified in place,
-with the original reason kept under `"was"`.
+Every record gets a manifest, `{stem}_supplementary_info.json`, listing each
+file's original name, label, source and checksum, plus what was not taken and
+why (too large, duplicate, blocked by the publisher). It also lets a second run
+skip work already done; `--refresh-supplementary` re-checks for new files. For
+the manifest format, the twenty sources tried and how refusals are reported, see
+[docs/supplementary.md](docs/supplementary.md).
 
 ### Size cap
 
@@ -719,7 +645,7 @@ they always did: supplements as numbered siblings of the PDF, linked deposits
 in `{stem}_data_artifacts/`.
 
 **It is not literally everything, and the run says so.** The publishers listed
-as uncovered under [Where the files come from](#where-the-files-come-from) and
+as uncovered under [Where the files come from](docs/supplementary.md#where-the-files-come-from) and
 the repositories under [Not yet downloadable](#where-dataset-links-come-from-and-what-can-be-downloaded)
 are recorded in the sidecar, not fetched.
 
@@ -911,12 +837,12 @@ the XML beside the PDF.
 
 ## Institutional access via cookies (ie using your library's subscriptions)
 
-**Off until you set it up.** fetchpdf normally uses only open-access sources.
-If you belong to a university or institute whose library subscribes to
-journals, a one-time setup lets fetchpdf also download papers through your
-library, for the papers that have no open-access copy.
+**Off until you set it up.** If you belong to an institution that subscribes
+to journals, the `fetchcookies` command may allow fetchpdf to also download papers
+through your institution's subscriptions, for the papers that have no open-access
+copy.
 
-### Set it up (once, about three minutes)
+### Set it up (about three minutes)
 
 Browser cookie support is included in the standard fetchpdf installation.
 
@@ -938,136 +864,9 @@ The wizard asks two questions, then opens some tabs:
    that loaded before you signed in. Check that each one opens the PDF, then
    press Enter.
 
-The wizard then tests every publisher and prints what works:
-
-```
-    Wiley              ✅ ok
-    Taylor & Francis   ✅ ok
-    SAGE               ✅ ok
-    Springer           ⚠️  no access
-    Hogrefe            ❌ not signed in
-```
-
-Offer to retry the ones that did not work, or leave them. `no access` means a
-session exists but the test article was refused: the session lapsed, or your
-library does not take that particular journal. Access is turned on only if at
-least one publisher works.
-
 **Cookies often expire within hours**. You likely will have to rerun `fetchpdf fetchcookies` periodically to restore access.
 
-### Living with it
-
-| You want to | Run |
-|---|---|
-| See which publishers work right now | `fetchpdf cookies check` |
-| Fix publishers whose session lapsed | `fetchpdf cookies refresh` (reopens just those tabs; usually no password; `--publishers wiley,sage` to check only some) |
-| Skip it for one run | `fetchpdf ... --no-cookies` |
-| Retry only through your library, e.g. for DOIs that already failed everywhere else | `fetchpdf failed.csv -o pdfs --cookies-only` |
-| Turn it off | `fetchpdf cookies disable` |
-
-Sessions lapse on the publisher's schedule. When a publisher refuses every
-request in a run, the run ends by saying so:
-
-```
-🔐 Institutional access:
-    wiley.com: 0 of 12 PDFs -- the session has probably expired (or was never made). Run `fetchpdf cookies refresh`.
-```
-
-You don't have to remember any of this. When a run ends with failures at a
-publisher the library route covers, fetchpdf says how many there are and where,
-and offers to sign you in to **only those publishers**: one failed Wiley paper
-opens one Wiley tab, not six. If access is not set up yet, this is the setup;
-if it is, it is a refresh of those publishers' sign-ins. Answer `y` and it
-signs you in, then retries just those papers through your library in the same
-run. This works the same for a single DOI and for a batch:
-
-```
-🔐 3 failed papers (Wiley 2, Taylor & Francis 1) may be available through your library's subscriptions, by importing your browser's cookies.
-   Sign in to Wiley and Taylor & Francis through your library and retry them? [y/N]:
-```
-
-Runs that cannot be asked (pipes, cron, `--json`) print the command instead
-(`fetchpdf fetchcookies --publishers wiley,tandf`, or `refresh --publishers ...`).
-`--no-cookies` and `--cookies FILE` turn the offer off. Royal Society papers are
-not offered, because there is no test article to sign in on.
-
-Because cookies are read from your browser at the start of each run, keeping
-the browser signed in (simply using it) keeps fetchpdf signed in too. Clearing
-your browser's cookies signs fetchpdf out as well.
-
-### What it covers, and where it sits in the chain
-
-Publishers whose PDF address follows from the DOI: **Wiley** (`10.1002`,
-`10.1111`), **Taylor & Francis** (`10.1080`), **SAGE** (`10.1177`),
-**Springer** (`10.1007`, `10.1057`), the **Royal Society** (`10.1098`),
-**Hogrefe** (`10.1027`), **INFORMS** (`10.1287`), **PNAS** (`10.1073`),
-**Science** (`10.1126`), **ASCO** (`10.1200`), **AHA** (`10.1161`), **APS**
-(`10.1152`), **ASM** (`10.1128`), **ATS** (`10.1164`), **ACS** (`10.1021`) and
-**FASEB** (`10.1096`).
-
-Publishers whose PDF address is not derivable from the DOI are reached through
-the DOI link, and the PDF the landing page declares is fetched: **AACR**
-(`10.1158`), **Cold Spring Harbor** (`10.1101`), **Oncotarget** (`10.18632`),
-**Oxford** (`10.1093`, `10.1210`, `10.4049`), **JAMA** (`10.1001`), **ASH**
-(`10.1182`), **Company of Biologists** (`10.1242`), **ERS** (`10.1183`),
-**BMJ** (`10.1136`), **Bioscientifica** (`10.1530`) and **LWW** (`10.1097`).
-
-**IEEE Xplore** (`10.1109`) keys articles by a number the DOI does not
-contain, so the route reads it from the DOI link's redirect and fetches
-`stampPDF/getPDF.jsp` with your cookies. Sign in once (or just open any IEEE
-PDF from a network your library covers) and the session cookies carry over.
-
-Several of these are open access but sit behind a Cloudflare bot check that a
-plain download cannot pass. Opening any article on the site once in your
-everyday browser earns the clearance cookie, and the next run reuses it.
-Other DOIs are untouched and produce no extra output.
-
-It runs right after the fast open-access lookups (repositories, PMC,
-Unpaywall), so a paper that is free anywhere is fetched from there and never
-spends a subscription download. It runs before the slow long tail (Crossref
-landing pages, CORE, DOAJ, DataCite, ...), where a subscription answers in a
-second or two. The PDF meets the same identity check as every other source and
-is reported as `institutional_cookies` in source tracking and `--json`. It also
-fills the PDF half of `--get-xml-or-html-and-pdf` runs.
-
-### Sign-in, the VPN, and Cloudflare
-
-- **Your own browser, not one fetchpdf drives.** Sign-in pages refuse a browser
-  they can tell is automated: HarvardKey answers "Unable to sign in". That is
-  why setup opens tabs in your everyday browser and reads its cookies (via
-  `browser_cookie3`) instead. `fetchpdf cookies window` keeps the automated variant
-  for libraries whose sign-in tolerates it.
-- **No VPN needed.** A session made through your library's sign-in belongs to
-  your account, not your IP address, so it works off the institutional VPN.
-  That matters when the VPN blocks other sources. Access you get only from
-  being on the campus network or VPN does not carry over.
-- **Cloudflare.** Wiley, Taylor & Francis and SAGE refuse a plain HTTP client.
-  With your browser's cookies and its User-Agent the request usually gets
-  through; when a challenge is served anyway, fetchpdf retries in a headed
-  browser on a private Xvfb display. Set `FETCHPDF_INSTITUTIONAL_VISIBLE=1` to
-  watch it on your own screen.
-- **Known gap:** Springer's "Access through your institution" loops for some
-  libraries (Harvard among them), leaving no session to use.
-
-### Privacy and your licence
-
-- Only cookies for the covered publishers' own domains are read from your
-  browser, written (owner-only, under `~/.config/fetchpdf/`), or sent. A
-  redirect to another host carries none; secure cookies stay on https; expired
-  ones are skipped. Nothing but URLs and HTTP statuses is logged. Treat the
-  files as passwords and keep them out of synced folders.
-- **Stay within your licence.** Most subscription licences allow downloading
-  for your own research and forbid systematic or bulk downloading; publishers
-  enforce that by blocking the whole institution. fetchpdf stops after 5,000
-  library downloads per run (`--cookies-max N` changes it). That is a
-  backstop; keeping to your licence is up to you.
-
-### Without setup: a cookie file
-
-`--cookies FILE` uses a cookie file for one run instead of the configured
-browser. Make one with `fetchpdf cookies export --browser chrome`, or with a browser
-cookie-export extension (a Netscape `cookies.txt`, JSON, or Playwright
-`storage_state`).
+Further documentation on `fetchcookies` can be found [here](docs/fetchcookies.md).
 
 ## Calling fetchpdf from a script or an agent
 

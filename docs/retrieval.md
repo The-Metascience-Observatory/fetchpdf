@@ -195,3 +195,23 @@ honour that sets `"enabled": false` on both sources in its ladder config
 Publisher HTML needs a forgiving parser, the `html` extra — see
 [Optional extras](../README.md#optional-extras). Without it the T2 rung demotes
 with a logged reason and the ladder descends normally.
+
+## OpenAlex paid full-text PDFs
+
+The end-of-run offer to buy PDFs from OpenAlex's full-text API (see
+[the README](../README.md#installation)) works as follows:
+
+- **Partial credit.** The available credit is the key's free daily allowance
+  ($1/day, reset at midnight UTC) plus any prepaid balance, read from OpenAlex's
+  free `/rate-limit` endpoint. When it covers only some of the papers, only
+  those are offered.
+- **Validation.** Each purchased PDF goes through the same identity check as
+  every other source, and recovered papers are removed from `failed_dois.csv`.
+- **Non-interactive runs never buy.** Pipes, cron and `--json` runs print the
+  available count and cost, and buy nothing. Agents and scripts can therefore
+  run fetchpdf without risk of spending credit; a human has to answer the
+  prompt in a terminal.
+- **Modes that skip it.** `--cookies-only`, `--abstract-only` and the XML-only
+  modes skip the offer entirely.
+- **No key.** Without `OPENALEXAPIKEY` the run only says how many papers are
+  available.

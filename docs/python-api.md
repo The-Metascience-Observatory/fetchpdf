@@ -102,7 +102,7 @@ results = batch_fetch_pdfs(
 Each failed record gets a row with its identifier, linked to doi.org or PubMed for
 a manual download, and the filename to save it under so a re-run picks it up. At
 the end of the run a second table lists
-[supplementary material and figures that could not be obtained](../README.md#refused-is-not-absent).
+[supplementary material and figures that could not be obtained](supplementary.md#refused-is-not-absent).
 
 To disable the report, pass `create_missing_report=False`.
 
