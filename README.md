@@ -9,7 +9,6 @@ A comprehensive Python package to download academic papers (PDFs) from DOIs (or 
 - [Installation](#installation)
 - [Quick Start](#quick-start)
   - [Getting more than the PDF](#getting-more-than-the-pdf) — XML/HTML, supplementary material, linked datasets
-  - [PMID Support](#pmid-support)
   - [Other commands](#other-commands)
 - [Usage Examples](#usage-examples)
 - [Batch Processing & Parallel Execution](#batch-processing--parallel-execution)
@@ -275,26 +274,6 @@ results = batch_fetch_pdfs(
 
 To collect supplements for one record you already have on disk, call
 `pull_supplementary_for` directly — see [API Reference](#api-reference).
-
-
-
-### PMID Support
-
-`fetchpdf`, `fetch_pdf` and `batch_fetch_pdfs` accept a PMID wherever they accept a DOI. The tool first resolves PMID → DOI (NCBI, then Europe PMC and a Crossref title search as fallbacks), then runs the normal DOI download flow. (`fetch_metadata_from_doi` and `fetchpdf-pubpeer` take DOIs only.)
-
-**CLI examples:**
-```bash
-# Plain PMID
-fetchpdf "33262244" -o ./pdfs -v
-
-# PMID with prefix
-fetchpdf "PMID:33262244" -o ./pdfs
-
-# PubMed URL
-fetchpdf "https://pubmed.ncbi.nlm.nih.gov/33262244/" -o ./pdfs
-```
-
-If a PMID cannot be resolved to a DOI, the tool still tries PMID-native sources (the PubMed page's `citation_pdf_url`); if those fail too, the record is reported as failed.
 
 ### Other commands
 
