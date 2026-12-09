@@ -1036,7 +1036,7 @@ def skip_check_extensions(tiered: bool) -> list:
 
     Two gates, deliberately. How many suffixes count is a property of the TIERED
     path only: widening it for --pull-supplementary would start skipping
-    default-path records that happen to have a .fulltext.html or .landing.html on
+    default-path records that happen to have a .fulltext.html on
     disk, which the chain would otherwise have re-attempted.
 
     Shared rather than inlined because two places have to agree exactly -- the
@@ -1192,12 +1192,10 @@ def last_resorts_enabled():
 
 
 #: Progress-display label per artifact suffix. Longest suffix first, so
-#: ".fulltext.html" is not read as a landing page and ".source.tar.gz" is not
-#: read as a gzip of nothing in particular.
+#: ".source.tar.gz" is not read as a gzip of nothing in particular.
 _FORMAT_LABELS = (
     (".source.tar.gz", "latex"),
     (".fulltext.html", "html"),
-    (".landing.html", "landing"),
     (".suppl.zip", "suppl"),
     ("_abstract.md", "abstract"),
     (".xml", "xml"),

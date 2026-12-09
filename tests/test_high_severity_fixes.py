@@ -197,10 +197,10 @@ XHTML_ARTICLE = (
 
 
 @pytest.mark.parametrize("content,tier", [
-    (XHTML_ARTICLE, Tier.T7_LANDING),
+    (XHTML_ARTICLE, None),
     (b"<!-- generated -->\n<html><body><table><tr><td>1</td></tr></table></body></html>",
      Tier.T2_HTML),
-    (b"\xef\xbb\xbf<!DOCTYPE html><html><body>x</body></html>", Tier.T7_LANDING),
+    (b"\xef\xbb\xbf<!DOCTYPE html><html><body>x</body></html>", None),
     (b'\xef\xbb\xbf<?xml version="1.0"?><article><body><sec>x</sec></body></article>',
      Tier.T1_XML),
     (b'<?xml version="1.0"?><!DOCTYPE article PUBLIC "a" "b"><article><body/></article>',

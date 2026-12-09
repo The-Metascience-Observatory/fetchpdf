@@ -127,7 +127,7 @@ def _ladder_goals(tiers: Sequence[Tier], slots) -> GoalSet:
         wanted = tuple(t for t in group if t in tiers)
         if wanted:
             goals.append(Goal(name=name, tiers=wanted))
-    # A ladder restricted to nothing the slots accept (only T6/T7, say) would give
+    # A ladder restricted to nothing the slots accept (only T6, say) would give
     # an empty goal set and a walk that accepts nothing. Fall back to the default
     # rather than silently failing every record.
     return GoalSet(goals) if goals else single_best(tiers)

@@ -499,7 +499,7 @@ def test_no_dead_alt_version_machinery():
     assert not hasattr(tiers, "PREPRINT_MARKER")
     assert not hasattr(tiers, "VOR_EXTENSIONS")
     assert not hasattr(tiers.Tier, "T8_ALT_VERSION")
-    assert len(list(tiers.Tier)) == 7
+    assert len(list(tiers.Tier)) == 6
     assert not hasattr(artifact.Artifact, "is_version_of_record")
 
 

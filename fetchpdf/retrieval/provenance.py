@@ -133,6 +133,7 @@ class ProvenanceRecord:
         return {
             "schema_version": _SCHEMA_VERSION,
             "identifier": self.identifier,
+            "status": "fulltext" if self.artifacts else "no_fulltext",
             "target_task": self.target_task,
             "flags": self.flags,
             "started_at": _iso(self.started_at),
@@ -152,7 +153,7 @@ class ProvenanceRecord:
 def sidecar_path_for(artifact_path: str) -> str:
     """Sidecar sits beside the artifact, keyed on the same stem."""
     stem = artifact_path
-    for suffix in (".source.tar.gz", ".fulltext.html", ".landing.html", ".suppl.zip"):
+    for suffix in (".source.tar.gz", ".fulltext.html", ".suppl.zip"):
         if stem.endswith(suffix):
             return stem[: -len(suffix)] + SIDECAR_SUFFIX
     return os.path.splitext(stem)[0] + SIDECAR_SUFFIX

@@ -15,16 +15,14 @@
       "T2_HTML",
       "T3_SOURCE",
       "T4_SUPPLEMENT",
-      "T5_PDF",
-      "T7_LANDING"
+      "T5_PDF"
     ],
     "screening": [
       "T1_XML",
       "T2_HTML",
       "T3_SOURCE",
       "T6_PLAINTEXT",
-      "T5_PDF",
-      "T7_LANDING"
+      "T5_PDF"
     ]
   },
   "_ladders_comment": [
@@ -65,9 +63,6 @@
     ],
     "T6_PLAINTEXT": [
       "core_fulltext"
-    ],
-    "T7_LANDING": [
-      "landing_page"
     ]
   },
   "sources": {
@@ -197,13 +192,6 @@
         "doi"
       ],
       "notes": "Always stamped tables_unavailable=true. Refuses to return anything when target_task is extraction."
-    },
-    "landing_page": {
-      "callable": "landing:fetch_landing_page",
-      "requires": [
-        "doi"
-      ],
-      "notes": "Last resort. Recorded so a record that produced nothing usable is distinguishable from one never attempted."
     }
   },
   "rate_limits": {

@@ -35,7 +35,6 @@ class Tier(IntEnum):
     T4_SUPPLEMENT = 4   # .xlsx/.csv/.tsv/.docx. Often the underlying data; partial coverage.
     T5_PDF = 5          # Structure must be reconstructed. Undetectable numeric corruption.
     T6_PLAINTEXT = 6    # Flattened. Destroys row/column association SILENTLY.
-    T7_LANDING = 7      # Landing page / abstract-only / search fallback.
 
 
 #: Default on-disk suffix per tier. Sources may override via Artifact.extension
@@ -47,7 +46,6 @@ TIER_EXTENSIONS = {
     Tier.T4_SUPPLEMENT: ".suppl.zip",
     Tier.T5_PDF: ".pdf",
     Tier.T6_PLAINTEXT: ".txt",
-    Tier.T7_LANDING: ".landing.html",
 }
 
 #: Every suffix the retrieval layer may write, best tier first: the

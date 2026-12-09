@@ -200,7 +200,7 @@ def retrieve_tiered(
             break
         if tier not in goalset.wanted_tiers():
             # No unfilled goal accepts this tier. Under --get-xml-or-html-and-pdf that
-            # skips T3/T4/T7 outright: a LaTeX tarball or a landing page fills
+            # skips T3/T4 outright: a LaTeX tarball or a supplement fills
             # neither the structured nor the PDF slot, so trying them would only
             # cost time.
             continue
@@ -392,6 +392,10 @@ def _judge(artifact: Artifact, expected: Tier, ctx, order: List[Tier],
     artifact.
     """
     actual = classifier.classify(artifact.content, declared=artifact.tier)
+    if actual is None:
+        return False, ValidationResult.failure(
+            f"not full text ({classifier.describe(artifact.content)})"
+        )
     if actual != artifact.tier:
         artifact.declared_tier = artifact.tier
         artifact.tier = actual
@@ -416,7 +420,7 @@ def _judge(artifact: Artifact, expected: Tier, ctx, order: List[Tier],
     # chain at T5 has its own Elsevier XML fallback, so it sometimes hands back
     # a T1 document; every rung above has already been tried and failed, so
     # finding structured full text late is a windfall, not a violation. Dropping
-    # it is how one record with usable full text ended up saved as a landing page.
+    # it would throw away usable full text.
     if order.index(artifact.tier) > order.index(expected):
         return False, ValidationResult.failure(
             f"content is {artifact.tier.name}, not {expected.name}"
@@ -525,10 +529,7 @@ def _validate_for_tier(artifact: Artifact, ctx, ids=None) -> ValidationResult:
         return ValidationResult(
             ok=True, checks_passed=["min-chars"], n_chars=len(text.strip())
         )
-    # T7: a landing page is accepted as what it is, and marked as holding no tables.
-    if not artifact.content:
-        return ValidationResult.failure("empty landing page")
-    return ValidationResult(ok=True, checks_passed=["non-empty"])
+    return ValidationResult.failure(f"no validator for {tier.name}")
 
 
 def _registry_title(doi: str) -> str:
@@ -643,10 +644,6 @@ def _rank_of(tier: Tier, tiers: List[Tier]) -> int:
     would let a T5 PDF overwrite a better T6 screening artifact under
     --upgrade-existing. This is the same argument _judge's docstring already
     makes, applied to the one place that was still comparing ints.
-
-    A preprint is ranked where the T8 rung sits even when that rung is not being
-    walked, so --upgrade-existing without --alt-version cannot "upgrade" a
-    preprint into a landing page.
     """
     if tier in tiers:
         return tiers.index(tier)

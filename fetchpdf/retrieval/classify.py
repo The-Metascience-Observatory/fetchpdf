@@ -3,7 +3,7 @@
 Servers lie, and they lie in the direction that costs us most: an Elsevier TDM
 endpoint advertising text/xml can return an HTML entitlement page, and a
 publisher "PDF" link can return a landing page as application/pdf. Trusting the
-header means a T7 landing page enters the pipeline labelled T1.
+header means a landing page enters the pipeline labelled T1.
 
 The served Content-Type is still recorded in provenance -- knowing that a server
 claimed XML and delivered HTML is diagnostic. It just never decides anything.
@@ -81,10 +81,10 @@ def looks_like_html(content: bytes) -> bool:
     return bool(content) and bool(_HTML_RE.match(_first_markup(content)))
 
 
-def classify(content: bytes, declared: Optional[Tier] = None) -> Tier:
-    """The tier these bytes actually are."""
+def classify(content: bytes, declared: Optional[Tier] = None) -> Optional[Tier]:
+    """The tier these bytes actually are, or None when they are not full text."""
     if not content:
-        return Tier.T7_LANDING
+        return None
 
     head = content[:4096]
 
@@ -99,7 +99,7 @@ def classify(content: bytes, declared: Optional[Tier] = None) -> Tier:
 
     markup = _first_markup(content)
     if _HTML_RE.match(markup):
-        return Tier.T2_HTML if _TABLE_RE.search(content) else Tier.T7_LANDING
+        return Tier.T2_HTML if _TABLE_RE.search(content) else None
 
     if markup.startswith(b"<"):
         window = content[:262144]
@@ -111,7 +111,7 @@ def classify(content: bytes, declared: Optional[Tier] = None) -> Tier:
             return Tier.T1_XML
         # XML, but not a structured full-text document: an API error envelope,
         # an OAI wrapper, an RSS feed.
-        return Tier.T7_LANDING
+        return None
 
     text = content[:65536].decode("utf-8", errors="replace").lstrip("\ufeff")
     if _DELIMITED_RE.match(text):

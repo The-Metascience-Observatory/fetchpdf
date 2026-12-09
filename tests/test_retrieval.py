@@ -823,7 +823,7 @@ def test_missing_pmcid_triggers_stage3_then_retries(tmp_path):
     (b"\x1f\x8b\x08 tarball", Tier.T3_SOURCE),
     (b"PK\x03\x04 zip", Tier.T4_SUPPLEMENT),
     (b"<!DOCTYPE html><html><table><tr><td>1</td></tr></table></html>", Tier.T2_HTML),
-    (b"<!DOCTYPE html><html><p>landing</p></html>", Tier.T7_LANDING),
+    (b"<!DOCTYPE html><html><p>landing</p></html>", None),
     (b'<?xml version="1.0"?><article><body/></article>', Tier.T1_XML),
     (b"plain running text with no markup at all", Tier.T6_PLAINTEXT),
 ])
@@ -882,28 +882,38 @@ def test_better_than_expected_tier_is_kept(tmp_path):
     """The T5 legacy chain has its own XML fallback and sometimes returns JATS.
 
     Every tier above T5 has already failed by then, so a T1 document arriving
-    late is a windfall. Rejecting it for not matching the rung is how a record
-    with perfectly good Elsevier full-text XML ended up saved as a landing page.
+    late is a windfall, not a mismatch to reject.
     """
     def legacy_returning_xml(ids, ctx):
         return Artifact(content=VALID_JATS, tier=Tier.T5_PDF,
                         source="legacy_pdf_chain", url="https://l", http_status=200,
                         served_content_type="application/pdf")
 
-    def landing(ids, ctx):
-        return Artifact(content=b"<!DOCTYPE html><html><p>abstract</p></html>",
-                        tier=Tier.T7_LANDING, source="landing",
-                        url="https://l", http_status=200)
-
     result = run_engine(
         tmp_path,
-        {Tier.T5_PDF: [("legacy", legacy_returning_xml)],
-         Tier.T7_LANDING: [("landing", landing)]},
+        {Tier.T5_PDF: [("legacy", legacy_returning_xml)]},
     )
 
     assert result.path.endswith(".xml")
     assert result.artifact.tier == Tier.T1_XML
     assert result.artifact.declared_tier == Tier.T5_PDF
+
+
+def test_landing_page_is_rejected_and_recorded_as_no_fulltext(tmp_path):
+    """A landing page is not full text: nothing is saved, and the sidecar says so."""
+    def pdf_link_serving_landing(ids, ctx):
+        return Artifact(content=b"<!DOCTYPE html><html><p>abstract</p></html>",
+                        tier=Tier.T5_PDF, source="pdf", url="https://l",
+                        http_status=200, served_content_type="application/pdf")
+
+    result = run_engine(tmp_path, {Tier.T5_PDF: [("pdf", pdf_link_serving_landing)]},
+                        want_provenance=True)
+
+    assert not result
+    sidecar = json.loads((tmp_path / "rec.provenance.json").read_text())
+    assert sidecar["status"] == "no_fulltext"
+    assert sidecar["artifact"] is None
+    assert "not full text" in sidecar["attempts"][-1]["outcome"]
 
 
 def test_pdf_zero_table_count_is_not_reported_as_a_finding(tmp_path):
@@ -1083,7 +1093,6 @@ def test_no_sidecar_without_the_flag(tmp_path):
     ("/o/10.1--x.xml", "xml"),
     ("/o/10.1--x.pdf", "pdf"),
     ("/o/10.1--x.fulltext.html", "html"),
-    ("/o/10.1--x.landing.html", "landing"),
     ("/o/10.1--x.source.tar.gz", "latex"),
     ("/o/10.1--x.suppl.zip", "suppl"),
     ("/o/10.1--x.txt", "text"),
@@ -1097,10 +1106,9 @@ def test_format_label_reads_the_suffix(path, label):
 
 
 def test_multipart_suffixes_are_not_mistaken_for_their_tail():
-    """'.fulltext.html' must not be read as a landing page, nor '.suppl.zip' as a source archive."""
+    """'.source.tar.gz' must not be read as a bare gzip."""
     from fetchpdf.fetchpdf import format_label
 
-    assert format_label("a.fulltext.html") != format_label("a.landing.html")
     assert format_label("a.source.tar.gz") == "latex"
 
 
@@ -1404,7 +1412,6 @@ def test_tiers_filling_no_goal_are_skipped(tmp_path):
         Tier.T3_SOURCE: [("latex", tracker("latex"))],
         Tier.T4_SUPPLEMENT: [("suppl", tracker("suppl"))],
         Tier.T5_PDF: [("pdf", _pdf_src)],
-        Tier.T7_LANDING: [("landing", tracker("landing"))],
     }
     run_engine(tmp_path, tier_map, get_xml_or_html=True)
     assert touched == [], f"wasted requests on {touched}"
