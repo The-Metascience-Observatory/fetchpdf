@@ -657,3 +657,29 @@ def test_attempts_at_one_site_are_spaced(monkeypatch):
     inst._pace("oup.com")
     inst._pace("wiley.com")
     assert len(slept) == 1 and 1.5 < slept[0] <= 2
+
+
+def test_a_lone_browser_fetch_does_not_wait_to_retry_a_refusal(monkeypatch):
+    """The 8 s wait-and-reload is for a burst of parallel browsers. Alone, a 403
+    is a paywall and the retry only costs time."""
+    monkeypatch.setattr(inst, "_browsers_open", 0)
+    monkeypatch.setattr(inst, "_browsers_started", 0)
+    start, at_entry = inst._browser_enter()
+    assert not inst._browser_overlapped(start, at_entry)
+    inst._browser_exit()
+
+
+@pytest.mark.parametrize("other_starts_first", [True, False])
+def test_a_browser_fetch_alongside_another_retries_a_refusal(monkeypatch, other_starts_first):
+    monkeypatch.setattr(inst, "_browsers_open", 0)
+    monkeypatch.setattr(inst, "_browsers_started", 0)
+    if other_starts_first:
+        inst._browser_enter()
+        start, at_entry = inst._browser_enter()
+        inst._browser_exit()           # the other one finished before our 403
+    else:
+        start, at_entry = inst._browser_enter()
+        inst._browser_enter()
+        inst._browser_exit()           # one started and finished during ours
+    assert inst._browser_overlapped(start, at_entry)
+    inst._browser_exit()

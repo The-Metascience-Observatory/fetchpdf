@@ -1086,15 +1086,53 @@ def _fetch_pdf_via_context(page, url: str) -> Tuple[Optional[bytes], dict]:
     return body, info
 
 
+_browser_lock = threading.Lock()
+_browsers_open = 0             # fetch_in_browser calls in flight
+_browsers_started = 0          # fetch_in_browser calls ever started
+
+
+def _browser_enter() -> Tuple[int, bool]:
+    global _browsers_open, _browsers_started
+    with _browser_lock:
+        _browsers_open += 1
+        _browsers_started += 1
+        return _browsers_started, _browsers_open > 1
+
+
+def _browser_exit() -> None:
+    global _browsers_open
+    with _browser_lock:
+        _browsers_open -= 1
+
+
+def _browser_overlapped(my_start: int, overlapped_at_entry: bool) -> bool:
+    """Did another browser fetch run alongside this one at any point?"""
+    with _browser_lock:
+        return (overlapped_at_entry or _browsers_open > 1
+                or _browsers_started > my_start)
+
+
 def fetch_in_browser(doi, save_path, cookies, user_agent=None,
                      verbose=False, retry_refused=True) -> Optional[str]:
     """The cookie route through a real browser. Returns the PDF URL, or None.
 
     *retry_refused* waits and retries once after a 403/429, for Cloudflare
-    refusing a burst of workers on one site. A single probe per publisher
-    (``fetchpdf cookies check``) is no burst, and a paywall's 403 would only
-    cost it ~10 s more, so it turns this off.
+    refusing a burst of workers on one site. It applies only when another
+    browser fetch ran alongside this one: alone there is no burst, and a
+    paywall's 403 would only cost ~10 s more (a single DOI, a --workers 1 run,
+    or the one probe per publisher of ``fetchpdf cookies check``, which turns
+    it off outright).
     """
+    my_start, overlapped_at_entry = _browser_enter()
+    try:
+        return _fetch_in_browser(doi, save_path, cookies, user_agent, verbose,
+                                 retry_refused, my_start, overlapped_at_entry)
+    finally:
+        _browser_exit()
+
+
+def _fetch_in_browser(doi, save_path, cookies, user_agent, verbose,
+                      retry_refused, my_start, overlapped_at_entry) -> Optional[str]:
     article = publisher_article_url(doi)
     pdf_urls = publisher_pdf_urls(doi)
     from_landing = not pdf_urls and _prefix(doi) in PUBLISHER_LANDING_SITES
@@ -1162,7 +1200,8 @@ def fetch_in_browser(doi, save_path, cookies, user_agent=None,
                     except Exception:      # noqa: BLE001 - the page was still settling
                         page.wait_for_timeout(3000)
                         data, info = fetch_pdf_in_page(page, url)
-                    if retry_refused and not data and info.get("status") in (403, 429):
+                    if retry_refused and not data and info.get("status") in (403, 429) \
+                            and _browser_overlapped(my_start, overlapped_at_entry):
                         # Cloudflare refuses a burst of parallel workers (seen
                         # 2026-10-23 on PNAS: 2 of 6 at once, all fine singly).
                         page.wait_for_timeout(8000)
