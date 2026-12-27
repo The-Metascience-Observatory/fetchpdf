@@ -39,9 +39,12 @@ that legitimately fail one are common:
 | the article title on the front pages | accepted manuscripts (`nihms-*.pdf`), which print the title and not the publisher's DOI |
 | the title as a near match | Greek letters typeset in a Latin face, hyphenated line breaks, entity-mangled metadata |
 | the title embedded in the PDF's own metadata | documents whose text layer is too thin to carry one |
+| the title read off the page image by OCR, when `tesseract` is installed | scans, and fonts whose text does not decode |
+| the stamped arXiv id, when arXiv's record for it names the requested DOI | arXiv copies of papers retitled for publication |
 
 The title costs no extra request: resolution has already memoised the Crossref
-payload by the time a PDF is judged.
+payload by the time a PDF is judged. The arXiv signal costs one request to
+arXiv, made only for a stamped PDF that would otherwise be refused.
 
 Refusals are kept distinct rather than collapsed into one message, because
 *"this is a different paper"* is a bug signal, *"this document has no text
@@ -207,6 +210,9 @@ The end-of-run offer to buy PDFs from OpenAlex's full-text API (see
   those are offered.
 - **Validation.** Each purchased PDF goes through the same identity check as
   every other source, and recovered papers are removed from `failed_dois.csv`.
+  One that is refused is not deleted, since it was paid for: it moves to
+  `rejected/` with the reason in `rejected.csv`. A later run checks it again for
+  free and does not offer to buy it twice.
 - **Non-interactive runs never buy.** Pipes, cron and `--json` runs print the
   available count and cost, and buy nothing. Agents and scripts can therefore
   run fetchpdf without risk of spending credit; a human has to answer the

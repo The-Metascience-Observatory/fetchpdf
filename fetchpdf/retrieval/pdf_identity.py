@@ -32,11 +32,13 @@ would hide all three behind whichever is most common.
 
 import os
 import re
+import unicodedata
 from typing import List, Optional
 
-from ._util import matched_fraction, normalise_doi, squash
+from ._util import matched_fraction, normalise_doi, squash, strip_title_markup
 from .pdf_text import (
     engine_status,
+    ocr_pages,
     pdf_metadata,
     pdf_page_count,
     pdf_text,
@@ -195,6 +197,27 @@ GARBLED_MIN = 0.30
 #: Fewer words than this and the shape fraction is noise.
 GARBLED_MIN_WORDS = 50
 
+#: The other way a text layer says nothing: a font with no character map, so the
+#: page looks perfect and extracts as control codes and symbols. NBER working
+#: papers of about 2000 do this (w7771, w8072, w8365), and all three were deleted
+#: as different papers. The share of such characters over the front three pages
+#: was 0.34-0.40 for them; over 1,185 other PDFs it was 0.007 at the 99th
+#: percentile, and 0.17 for the worst that was not itself undecodable.
+UNDECODABLE_MIN = 0.20
+
+#: Fewer characters than this and the undecodable share is noise.
+UNDECODABLE_MIN_CHARS = 200
+
+#: Phrases on a page a repository puts in FRONT of the paper. It is about the
+#: repository, so it is neither read as the paper's text nor counted as one of
+#: its front pages. AgEcon Search's used up one of the three, leaving the title
+#: on page 4; in front of a scan it was the only text there, and the scan was
+#: refused as a different paper on the strength of it. A cover sheet that prints
+#: the paper's own title (JSTOR's) must not be listed: it is evidence.
+REPOSITORY_COVER_SIGNATURES = (
+    "free to researchers across the globe due to the work of agecon search",
+)
+
 _WORD_RE = re.compile(r"[^\W_]{3,}")
 _DIGIT_INSIDE_WORD_RE = re.compile(r"[^\W\d_]\d+[^\W\d_]")
 
@@ -267,6 +290,11 @@ _FILENAME_TITLE_RE = re.compile(
 )
 
 
+#: The signal on a WRONG verdict whose PDF prints the DOI as its own but shows no
+#: title in its text: a supplement, or a title that is there but not as text.
+DOI_WITHOUT_TITLE = "doi-without-title"
+
+
 class IdentityVerdict:
     """A state, a sentence explaining it, and the signals that fired."""
 
@@ -334,6 +362,7 @@ def verify_pdf_identity(source, doi: Optional[str] = None,
             "record it was fetched for",
         )
 
+    title = strip_title_markup(title)
     reader = _Reader(source)
     truncated = _truncation_reason(reader, pages, reference_chars)
 
@@ -371,6 +400,7 @@ def verify_pdf_identity(source, doi: Optional[str] = None,
     # are legible and do not carry the title (DOI_TITLE_MIN): then the later
     # signals decide, and a refusal says the DOI was seen and why it did not count.
     doi_discounted = ""
+    title_missing = False
     if doi:
         wanted = squash(normalise_doi(doi))
         if wanted and wanted in squashed_page:
@@ -387,6 +417,7 @@ def verify_pdf_identity(source, doi: Optional[str] = None,
                         and fraction < DOI_TITLE_MIN):
                     doi_discounted = ("but its front pages carry only {:.0%} of the "
                                       "title".format(fraction))
+                    title_missing = True
             if not doi_discounted:
                 return truncated or IdentityVerdict(
                     VERIFIED, "requested DOI found in the PDF text", ["doi-in-text"])
@@ -523,9 +554,9 @@ def verify_pdf_identity(source, doi: Optional[str] = None,
             if garbled is not None:
                 return IdentityVerdict(
                     UNREADABLE,
-                    "PDF's text layer is garbled OCR ({:.0%} of its words are "
-                    "not word-shaped; often a scan stored upside down), so it "
-                    "cannot be checked against {}".format(
+                    "PDF's text layer is garbled ({:.0%} of it is not writing: a "
+                    "font that does not decode, or OCR of a scan stored upside "
+                    "down), so it cannot be checked against {}".format(
                         garbled, doi or "the requested record"),
                 )
             return IdentityVerdict(
@@ -540,6 +571,7 @@ def verify_pdf_identity(source, doi: Optional[str] = None,
                 'PDF prints the requested DOI {}, so it is not taken as "{}" '
                 "(likely a paper citing it, or its supplement)".format(
                     doi_discounted, _clip(title)),
+                [DOI_WITHOUT_TITLE] if title_missing else [],
             )
         return IdentityVerdict(
             WRONG,
@@ -556,6 +588,119 @@ def verify_pdf_identity(source, doi: Optional[str] = None,
         "no title known for {} and its DOI is not printed in the PDF, so there "
         "is nothing to check the file against".format(doi or "this record"),
     )
+
+
+#: The stamp arXiv prints down the margin of page 1, which extracts as one line:
+#: "arXiv:1402.4848v1  [quant-ph]  19 Feb 2014" (no category before 2007). The
+#: version, the date and the line to itself are all required: a reference to
+#: somebody else's preprint has the id, and must not be read as this file's own.
+_ARXIV_STAMP_RE = re.compile(
+    r"^[ \t]*arXiv:(\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Za-z]{2})?/\d{7})v\d+"
+    r"[ \t]+(?:\[[\w.-]+\][ \t]+)?\d{1,2}[ \t]+[A-Z][a-z]{2}[ \t]+\d{4}[ \t]*$",
+    re.MULTILINE,
+)
+
+
+def stamped_arxiv_id(source) -> str:
+    """The arXiv id this PDF was served under, from its own stamp; "" if none.
+
+    No floor on the text: 10.1088/1361-6471/abbd48 opens with a cover drawn as
+    artwork, so the stamp is the only text page 1 has.
+    """
+    ids = set(_ARXIV_STAMP_RE.findall(_read_text(source, 1, min_chars=1) or ""))
+    return ids.pop() if len(ids) == 1 else ""
+
+
+def recheck_by_arxiv_stamp(verdict: IdentityVerdict, source, doi: Optional[str],
+                           title: Optional[str] = None, pages: Optional[str] = None,
+                           reference_chars: Optional[int] = None) -> IdentityVerdict:
+    """Give a PDF refused as WRONG a second look when arXiv served it.
+
+    A paper retitled between preprint and publication prints neither the DOI nor
+    the published title, so every signal above calls the right paper wrong:
+    10.1038/nature13171 is "Superconducting quantum circuits at the surface code
+    threshold..." in Nature and "Logic gates at the surface code threshold..."
+    (1402.4848) on arXiv. arXiv's record for the stamped id names the published
+    DOI, which settles it whatever the titles say. One request, and only for a
+    stamped PDF about to be refused.
+
+    When arXiv cannot be asked the answer is NO_REFERENCE, not WRONG: the title
+    alone cannot convict a preprint. Any other verdict is returned untouched.
+    """
+    if verdict.state != WRONG or not doi:
+        return verdict
+    from .resolve import arxiv_declared_dois
+
+    arxiv_id = stamped_arxiv_id(source)
+    if not arxiv_id:
+        return verdict
+    declared = arxiv_declared_dois(arxiv_id)
+    if declared is None:
+        return IdentityVerdict(
+            NO_REFERENCE,
+            "PDF is arXiv:{} under another title, and arXiv could not be asked "
+            "whether that is {}".format(arxiv_id, doi),
+        )
+    if normalise_doi(doi) not in declared:
+        return verdict
+    # Through the full check again, so a fragment is still refused as one.
+    return verify_pdf_identity(source, doi, title, pages=pages,
+                               reference_chars=reference_chars, arxiv_id=arxiv_id)
+
+
+def _title_in_one_place(wanted: str, page: str) -> float:
+    """`matched_fraction`, counting only the stretch of the page around the
+    title's longest run.
+
+    Over a whole page of prose a short title is assembled from scraps: "The size
+    of the proton" scored 0.89 on 10.1038/nature09250's supplement, whose title
+    is "2S-2P splitting in muonic hydrogen". A printed title is all together.
+    """
+    import difflib
+
+    if not wanted or not page:
+        return 0.0
+    run = difflib.SequenceMatcher(None, wanted, page, autojunk=False).find_longest_match(
+        0, len(wanted), 0, len(page))
+    slack = len(wanted) // 4
+    start = max(0, run.b - run.a - slack)
+    return matched_fraction(wanted, page[start:run.b - run.a + len(wanted) + slack])
+
+
+def recheck_by_ocr(verdict: IdentityVerdict, source, doi: Optional[str],
+                   title: Optional[str] = None, pages: Optional[str] = None,
+                   reference_chars: Optional[int] = None) -> IdentityVerdict:
+    """Read the title off the page image when the text layer could not show it.
+
+    For a PDF with no usable text, and for one that prints the DOI but no title
+    in its text (10.1126/science.adg7492 sets its title so that it does not
+    extract). OCR can only verify. A title it does not find is reported and
+    leaves the state alone, because a bad scan reads badly.
+    """
+    title = strip_title_markup(title)
+    if not title or not (verdict.state == UNREADABLE or DOI_WITHOUT_TITLE in verdict.signals):
+        return verdict
+    reader = _Reader(source)
+    first = 1 if reader.cover_text() else 0
+    wanted = squash(title)
+    read_any = False
+    for text in ocr_pages(source, range(first, first + TITLE_PAGES)):
+        flat = " ".join(text.lower().split())
+        if any(phrase in flat for phrase in PDF_WALL_SIGNATURES):
+            return verdict
+        read_any = read_any or bool(squash(text))
+        fraction = _title_in_one_place(wanted, squash(text))
+        if fraction >= DOI_TITLE_MIN:
+            return _truncation_reason(reader, pages, reference_chars) or IdentityVerdict(
+                VERIFIED,
+                "article title read from the page image ({:.0%} of it)".format(fraction),
+                ["title-by-ocr"],
+            )
+    if read_any:
+        return IdentityVerdict(
+            verdict.state, verdict.reason + "; OCR did not find the title either",
+            verdict.signals)
+    return verdict
 
 
 def expected_page_count(page_range: Optional[str]) -> Optional[int]:
@@ -653,8 +798,15 @@ def _truncation_reason(reader, page_range: Optional[str],
 
 
 def _garbled_fraction(text: Optional[str]) -> Optional[float]:
-    """The share of words no language would spell, when it is high enough to
-    mean the text layer is OCR noise; else None. See GARBLED_MIN."""
+    """The share of the text that is not writing, when it is high enough to mean
+    the text layer says nothing; else None. Either characters that do not decode
+    (UNDECODABLE_MIN) or words no language would spell (GARBLED_MIN)."""
+    chars = [c for c in text or "" if not c.isspace()]
+    if len(chars) >= UNDECODABLE_MIN_CHARS:
+        undecodable = sum(c == "\ufffd" or unicodedata.category(c) in ("Cc", "Co", "Cn")
+                          for c in chars) / len(chars)
+        if undecodable >= UNDECODABLE_MIN:
+            return undecodable
     words = _WORD_RE.findall(text or "")
     judged = bad = 0
     for word in words:
@@ -782,14 +934,30 @@ class _Reader:
         self.source = source
         self._text = {}
         self._tail = {}
+        self._cover = None
         self._pages = _UNSET
         self._metadata = None
         self._trailer = _UNSET
 
     def text(self, pages: Optional[int]) -> Optional[str]:
         if pages not in self._text:
-            self._text[pages] = _read_text(self.source, pages)
+            cover = self.cover_text() if pages is not None else ""
+            if cover:
+                text = (_read_text(self.source, pages + 1, min_chars=1) or "")[len(cover):]
+                self._text[pages] = text if len(text.strip()) >= MIN_FRONT_CHARS else None
+            else:
+                self._text[pages] = _read_text(self.source, pages)
         return self._text[pages]
+
+    def cover_text(self) -> str:
+        """Page 1's text when a repository put it there, else "".
+        See REPOSITORY_COVER_SIGNATURES."""
+        if self._cover is None:
+            text = _read_text(self.source, 1, min_chars=1) or ""
+            flat = " ".join(text.lower().split())
+            self._cover = text if any(
+                phrase in flat for phrase in REPOSITORY_COVER_SIGNATURES) else ""
+        return self._cover
 
     def tail_text(self, pages: int) -> Optional[str]:
         if pages not in self._tail:
@@ -845,10 +1013,12 @@ class _Reader:
 _UNSET = object()
 
 
-def _read_text(source, pages: Optional[int], from_end: bool = False) -> Optional[str]:
+def _read_text(source, pages: Optional[int], from_end: bool = False,
+               min_chars: Optional[int] = None) -> Optional[str]:
     """Text from the front `pages` (None = the whole document), or the back
     ones with `from_end`. A cover sheet is short, so the back gets no floor."""
-    min_chars = 1 if pages is None or from_end else MIN_FRONT_CHARS
+    if min_chars is None:
+        min_chars = 1 if pages is None or from_end else MIN_FRONT_CHARS
     if isinstance(source, (bytes, bytearray)):
         return pdf_text_from_bytes(bytes(source), max_pages=pages, min_chars=min_chars,
                                    from_end=from_end)

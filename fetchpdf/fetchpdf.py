@@ -26,7 +26,7 @@ from ._env import (
 )
 from ._http import (USER_AGENT, POLITE_USER_AGENT, headers_for,
                     elsevier_first_page_only, elsevier_headers)
-from .retrieval._util import unlink as _unlink_quietly
+from .retrieval._util import strip_title_markup, unlink as _unlink_quietly
 from . import _prompt
 
 # The ID Converter moved: www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/ now 301s
@@ -399,7 +399,7 @@ def _remember_title(doi: str, title, page_range=None, year=None, subtitle=None) 
     key = doi.strip().lower()
     if isinstance(title, (list, tuple)):
         title = title[0] if title else ""
-    title = str(title or "").strip()
+    title = strip_title_markup(title)
     with _TITLE_LOCK:
         if subtitle is not None:
             if isinstance(subtitle, (list, tuple)):
@@ -496,7 +496,7 @@ def _title_for(doi: str, verbose=False) -> str:
     if titles:
         _remember_title(key, titles[0], message.get("page"), _issued_year(message),
                         subtitle=message.get("subtitle") or [])
-        return str(titles[0])
+        return strip_title_markup(titles[0])
 
     # Crossref answered and has no such record. That is not the end of the
     # question -- it does not register Zenodo, OSF, figshare or Dryad DOIs.
@@ -507,7 +507,7 @@ def _title_for(doi: str, verbose=False) -> str:
     title, page_range = found
     if title:
         _remember_title(key, title, page_range)
-        return title
+        return strip_title_markup(title)
     with _TITLE_LOCK:
         _TITLE_MEMO.setdefault(key, "")
     return ""
@@ -581,9 +581,24 @@ _UNVERIFIED_KEPT = {}
 _UNVERIFIED_LOCK = threading.Lock()
 
 
-def _note_unverified(doi: str, url: str = "") -> None:
+#: Why each of them could not be checked, in the words of the end-of-run report.
+#: Kept apart because they ask for different things: re-running helps only the
+#: second and third; a scan has to be opened.
+_UNREADABLE_WHY = "no readable text (a scan, or a font that does not decode): open them to check"
+_UNREACHABLE_WHY = "the title or arXiv record could not be looked up: re-run them later"
+_NO_REFERENCE_WHY = "no title is known for the DOI, and the PDF does not print it"
+_UNVERIFIED_WHY = {}
+
+#: (doi, why, where the file was moved or "") for each PDF refused this run,
+#: except the scraper's guesses. Grouped by why at the end: 54 separate warnings
+#: hid that 27 of them had one cause.
+_REJECTIONS = []
+
+
+def _note_unverified(doi: str, url: str = "", why: str = _UNREACHABLE_WHY) -> None:
     with _UNVERIFIED_LOCK:
         _UNVERIFIED_KEPT.setdefault((doi or "").strip().lower(), url)
+        _UNVERIFIED_WHY.setdefault((doi or "").strip().lower(), why)
 
 
 #: Why each record's routes came up empty, keyed by lower-case DOI, for the
@@ -633,27 +648,94 @@ def unverified_records() -> dict:
 def _report_unverified_keeps() -> None:
     """Name the records whose PDF nobody was able to check.
 
-    Printed unconditionally. A run that produced a hundred of these was a run
-    against a rate-limited Crossref, not a clean corpus, and the difference is
-    invisible in the success count -- every one of them counted as a success.
+    Printed unconditionally, and by cause. The difference is invisible in the
+    success count -- every one of them counted as a success.
     """
     kept = unverified_records()
     if not kept:
         return
     _print_yellow_warning(
-        f"⚠️  {len(kept)} PDF(s) were KEPT WITHOUT VERIFICATION because Crossref "
-        f"could not be reached for their metadata. Re-run these once it is "
-        f"reachable; they are the only artifacts in this run nobody checked:"
-    )
-    for doi in sorted(kept)[:20]:
-        print(f"     - {doi}")
-    if len(kept) > 20:
-        print(f"     ... and {len(kept) - 20} more")
+        f"⚠️  {len(kept)} PDF(s) were KEPT WITHOUT VERIFICATION; they are the only "
+        f"ones in this run nobody checked:")
+    with _UNVERIFIED_LOCK:
+        _print_by_cause([(doi, _UNVERIFIED_WHY.get(doi, _UNREACHABLE_WHY)) for doi in kept])
+
+
+def _print_by_cause(records, shown=20) -> None:
+    """Print (doi, why) pairs grouped by why, the biggest group first."""
+    groups = collections.defaultdict(list)
+    for doi, why in records:
+        groups[why].append(doi)
+    for why, dois in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        print(f"   {len(dois)}: {why}")
+        for doi in sorted(dois)[:shown]:
+            print(f"     - {doi}")
+        if len(dois) > shown:
+            print(f"     ... and {len(dois) - shown} more")
+
+
+def _report_rejections() -> None:
+    """The PDFs refused this run, grouped by reason, and where they went."""
+    with _REJECTED_LOCK:
+        rejections = list(_REJECTIONS)
+    if not rejections:
+        return
+    print(f"🚫 {len(rejections)} downloaded PDF(s) were REJECTED as not the paper asked for:")
+    _print_by_cause([(doi, why) for doi, why, _ in rejections], shown=5)
+    folders = sorted({os.path.dirname(moved) for _, _, moved in rejections if moved})
+    if folders:
+        where = folders[0] if len(folders) == 1 else f'a "{REJECTED_DIR}" folder beside each paper'
+        print(f"   The ones bought from OpenAlex were kept in {where}, "
+              f"with the reasons in {REJECTED_CSV}.")
+
+
+#: Where a PDF that was paid for goes when the identity check refuses it. A
+#: refusal can be wrong, and deleting the file means paying again to find out.
+REJECTED_DIR = "rejected"
+REJECTED_CSV = "rejected.csv"
+_REJECTED_CSV_LOCK = threading.Lock()
+
+
+def _rejected_path(save_path: str) -> str:
+    folder, name = os.path.split(os.path.abspath(save_path))
+    return os.path.join(folder, REJECTED_DIR, name)
+
+
+def _move_to_rejected(save_path: str, doi: str, url: str, reason: str) -> str:
+    """Move a refused PDF to rejected/ and log why; its new path, or "" if it
+    could not be moved (it is then deleted, so it cannot pass for the paper)."""
+    import csv
+    from datetime import datetime
+
+    target = _rejected_path(save_path)
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        os.replace(save_path, target)
+    except OSError as exc:
+        _print_yellow_warning(f"⚠️  Could not keep the rejected PDF for {doi} ({exc.strerror})")
+        _unlink_quietly(save_path)
+        return ""
+    log = os.path.join(os.path.dirname(target), REJECTED_CSV)
+    with _REJECTED_CSV_LOCK:
+        try:
+            new = not os.path.exists(log)
+            with open(log, "a", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                if new:
+                    writer.writerow(["date", "doi", "file", "reason", "source_url"])
+                writer.writerow([datetime.now().isoformat(timespec="seconds"), doi,
+                                 os.path.basename(target), reason, url])
+        except OSError:
+            pass        # the file itself is what matters
+    return target
 
 
 def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=False,
-                           quiet_reject: bool = False) -> bool:
-    """True if the bytes just written are this DOI's paper. Deletes them if not.
+                           quiet_reject: bool = False,
+                           keep_rejected: bool = False) -> bool:
+    """True if the bytes just written are this DOI's paper. Deletes them if not
+    -- or, with *keep_rejected* (a PDF that was paid for), moves them to
+    rejected/ beside it.
 
     ONLY this paper's own material. A PDF the paper CITES belongs to somebody
     else and must not be collected. The bibliography of a research article is a
@@ -703,7 +785,9 @@ def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=Fals
     if not (doi or "").strip().startswith("10."):
         return True
 
-    from .retrieval.pdf_identity import TRUNCATED, WALL, WRONG, verify_pdf_identity
+    from .retrieval.pdf_identity import (DOI_WITHOUT_TITLE, NO_REFERENCE, TRUNCATED,
+                                         WALL, WRONG, recheck_by_arxiv_stamp,
+                                         recheck_by_ocr, verify_pdf_identity)
     from .retrieval.resolve import arxiv_id_from_doi
 
     title = _title_for(doi, verbose=verbose)
@@ -711,6 +795,8 @@ def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=Fals
         page_range = _PAGES_MEMO.get((doi or "").strip().lower(), "")
     verdict = verify_pdf_identity(save_path, doi, title, pages=page_range,
                                   arxiv_id=arxiv_id_from_doi(doi))
+    verdict = recheck_by_arxiv_stamp(verdict, save_path, doi, title, pages=page_range)
+    verdict = recheck_by_ocr(verdict, save_path, doi, title, pages=page_range)
     _note_identity(save_path, verdict.state, verdict.reason)
     if verdict.ok:
         return True
@@ -738,21 +824,39 @@ def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=Fals
     # does not apply to it.
     if verdict.state != WALL and (
             verdict.state not in (WRONG, TRUNCATED) or _metadata_was_unavailable(doi)):
-        _note_unverified(doi, url)
+        if _metadata_was_unavailable(doi) or (verdict.state == NO_REFERENCE and title):
+            why = _UNREACHABLE_WHY
+        elif verdict.state == NO_REFERENCE:
+            why = _NO_REFERENCE_WHY
+        else:
+            why = _UNREADABLE_WHY
+        _note_unverified(doi, url, why)
         _print_yellow_warning(
-            f"⚠️  Could not verify the PDF for {doi}: {verdict.reason} "
-            f"KEEPING the file unverified rather than deleting something nobody "
-            f"checked -- re-check this record once its metadata is reachable."
+            f"⚠️  Could not verify the PDF for {doi}: {verdict.reason}. "
+            f"KEEPING the file unverified rather than deleting something nobody checked."
         )
         return True
 
     _note_rejected(doi, url)
+    moved = _move_to_rejected(save_path, doi, url, verdict.reason) if keep_rejected else ""
+    if not moved:
+        _unlink_quietly(save_path)
     if verbose or not quiet_reject:
+        if verdict.state == TRUNCATED:
+            why = "only part of the article"
+        elif verdict.state == WALL:
+            why = "the publisher's access wall or preview page"
+        elif DOI_WITHOUT_TITLE in verdict.signals:
+            why = "prints the DOI but not the title (often a supplement)"
+        else:
+            why = "neither the DOI nor the title is in it"
+        with _REJECTED_LOCK:
+            _REJECTIONS.append((doi, why, moved))
         _print_yellow_warning(
-            f"⚠️  Discarded a PDF fetched for {doi}: {verdict.reason}"
+            f"⚠️  {'Rejected' if moved else 'Discarded'} a PDF fetched for {doi}: {verdict.reason}"
             + (f"\n     source: {url[:110]}" if url else "")
+            + (f"\n     kept in: {moved}" if moved else "")
         )
-    _unlink_quietly(save_path)
     return False
 
 
@@ -7736,8 +7840,54 @@ def _duration(seconds) -> str:
     return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m"
 
 
+def _judge_as(doi: str) -> str:
+    """The DOI an OpenAlex PDF is checked against: a supplement does not print
+    the title Crossref gives it ("Supplemental Material for ..."); it prints its
+    paper's, so it is checked against the paper when its DOI names one."""
+    from . import openalex_content as oac
+    return oac.supplement_parent(doi) or doi
+
+
 def _offer_openalex_content(failed, save_path_for, verbose=False, announce_none=False,
                             supplements=False):
+    """`_buy_from_openalex`, after a free look at what was bought before.
+
+    A PDF in rejected/ was already paid for. It is judged again, since the check
+    improves, and is not offered again if it is still refused.
+    """
+    recovered, still_rejected, rest = [], [], []
+    for ident in failed:
+        doi = resolve_identifier_to_doi(str(ident), verbose=verbose)
+        path = save_path_for(doi) if doi else ""
+        old = _rejected_path(path) if path else ""
+        if not old or not os.path.exists(old) or os.path.exists(path):
+            rest.append(ident)
+            continue
+        try:
+            shutil.copy2(old, path)
+        except OSError:
+            rest.append(ident)
+            continue
+        if _accept_downloaded_pdf(path, _judge_as(doi), verbose=verbose, quiet_reject=True):
+            _unlink_quietly(old)
+            recovered.append(ident)
+        else:
+            still_rejected.append(doi)
+    if recovered:
+        print(f"\n📚 {len(recovered)} PDF(s) bought from OpenAlex and rejected before "
+              f"now pass the check; nothing was charged.")
+    if still_rejected:
+        print(f"\n📚 Not offering {len(still_rejected)} OpenAlex PDF(s) already bought and "
+              f"rejected. They are in {REJECTED_DIR}/; delete one to buy it again.")
+    if not rest:
+        return recovered
+    return recovered + _buy_from_openalex(rest, save_path_for, verbose=verbose,
+                                          announce_none=announce_none,
+                                          supplements=supplements)
+
+
+def _buy_from_openalex(failed, save_path_for, verbose=False, announce_none=False,
+                       supplements=False):
     """End of run: offer to buy the failed papers' PDFs from OpenAlex.
 
     Asks OpenAlex which of *failed* it holds a PDF of (one list call per 50
@@ -7853,11 +8003,9 @@ def _offer_openalex_content(failed, save_path_for, verbose=False, announce_none=
     idents = {it.doi.lower(): by_doi[it.doi.lower()][0] for it in items}
 
     def accept(item, path):
-        # A supplement does not print the title Crossref gives it ("Supplemental
-        # Material for ..."); it prints its paper's. So it is checked against
-        # the paper when its DOI names one.
-        judge_as = (oac.supplement_parent(item.doi) if item.is_supplement else None) or item.doi
-        if not _accept_downloaded_pdf(path, judge_as, item.pdf_url, verbose=verbose):
+        judge_as = _judge_as(item.doi) if item.is_supplement else item.doi
+        if not _accept_downloaded_pdf(path, judge_as, item.pdf_url, verbose=verbose,
+                                      keep_rejected=True):
             return False
         _note_download_url(path, item.pdf_url)
         return True
@@ -9059,6 +9207,7 @@ def _main(argv=None, json_out=None):
         print("\n" + "=" * 60)
         print(f"✅ Success: {success_count}/{len(dois)} ({success_count/max(len(dois), 1)*100:.1f}%)")
         _report_unverified_keeps()
+        _report_rejections()
 
         if failed:
             print(f"\n❌ Failed DOIs ({len(failed)}):")
@@ -9117,6 +9266,7 @@ def _main(argv=None, json_out=None):
         print("\n" + "=" * 60)
         print(f"✅ Success: {success_count}/{len(identifiers)} ({success_count/max(len(identifiers), 1)*100:.1f}%)")
         _report_unverified_keeps()
+        _report_rejections()
 
         if failed:
             print(f"\n❌ Failed PMIDs ({len(failed)}):")

@@ -204,6 +204,47 @@ def pdf_metadata(source) -> dict:
     return {}
 
 
+#: A page that takes tesseract longer than this is not a title page.
+OCR_PAGE_TIMEOUT = 30
+
+
+def ocr_pages(source, pages):
+    """Yield the OCR text of each page index in `pages`, one page at a time.
+
+    Optional: yields nothing when the `tesseract` program or PyMuPDF (which
+    draws the page) is missing. A generator, so a caller that finds its title on
+    the first page does not pay for the rest.
+    """
+    import os
+    import shutil
+    import subprocess
+
+    program = shutil.which("tesseract")
+    module = _pymupdf()
+    if not program or module is None:
+        return
+    try:
+        document = _open_pymupdf(module, source)
+    except Exception:
+        return
+    try:
+        for index in pages:
+            if index >= document.page_count:
+                return
+            try:
+                image = document[index].get_pixmap(dpi=200).tobytes("png")
+                # One thread each: a batch runs several of these at once.
+                done = subprocess.run(
+                    [program, "stdin", "stdout"], input=image, capture_output=True,
+                    timeout=OCR_PAGE_TIMEOUT, env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+            except Exception:
+                continue
+            if done.returncode == 0:
+                yield done.stdout.decode("utf-8", errors="replace")
+    finally:
+        document.close()
+
+
 def _open_pymupdf(module, source):
     if isinstance(source, (bytes, bytearray)):
         return module.open(stream=bytes(source), filetype="pdf")

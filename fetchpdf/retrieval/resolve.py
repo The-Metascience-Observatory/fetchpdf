@@ -23,6 +23,7 @@ the literal step order would make.
 import re
 from typing import Iterable, List, Optional, Sequence
 
+from ._util import normalise_doi
 from .identifiers import IdentifierSet
 
 #: The ID Converter moved. www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/ now 301s
@@ -89,6 +90,58 @@ def arxiv_id_from_doi(doi: Optional[str]) -> Optional[str]:
         return None
     matched = _ARXIV_FROM_DOI_RE.search(str(doi).strip())
     return matched.group(1) if matched else None
+
+
+#: arXiv id -> the DOIs its record declares. Answers only, never failures.
+_ARXIV_DOIS_MEMO = {}
+
+
+def arxiv_declared_dois(arxiv_id: str) -> Optional[set]:
+    """The published DOIs arXiv's own record lists for this id, normalised.
+
+    An empty set is an answer: arXiv has the paper and no DOI for it. None means
+    arXiv could not be asked, which says nothing about the paper.
+    """
+    import xml.etree.ElementTree as ElementTree
+
+    import requests
+
+    from .._http import POLITE_USER_AGENT
+    from .ratelimit import shared_host_limiter
+
+    base = re.sub(r"v\d+$", "", str(arxiv_id or "").strip())
+    if not base:
+        return None
+    if base in _ARXIV_DOIS_MEMO:
+        return _ARXIV_DOIS_MEMO[base]
+    host = "export.arxiv.org"
+    for _attempt in range(2):
+        try:
+            shared_host_limiter().acquire(host)
+            r = requests.get(f"https://{host}/api/query", params={"id_list": base},
+                             headers={"User-Agent": POLITE_USER_AGENT}, timeout=20)
+        except requests.RequestException:
+            continue
+        if r.status_code != 200:
+            if r.status_code in (429, 503):
+                shared_host_limiter().penalize(host, 5)
+            continue
+        try:
+            root = ElementTree.fromstring(r.content)
+        except ElementTree.ParseError:
+            continue
+        dois = set()
+        for entry in root.iter("{http://www.w3.org/2005/Atom}entry"):
+            # An error comes back as an entry too, with a different id.
+            entry_id = entry.findtext("{http://www.w3.org/2005/Atom}id") or ""
+            if re.sub(r"v\d+$", "", entry_id.rpartition("/abs/")[2]) != base:
+                continue
+            for node in entry.iter("{http://arxiv.org/schemas/atom}doi"):
+                # One field can hold several: a paper and its erratum.
+                dois.update(normalise_doi(d) for d in re.split(r"[\s,;]+", node.text or "") if d)
+        _ARXIV_DOIS_MEMO[base] = dois
+        return dois
+    return None
 
 
 def arxiv_id_in(*values) -> Optional[str]:

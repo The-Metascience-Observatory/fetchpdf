@@ -343,7 +343,7 @@ def download_many(items: List[Available], save_path_for: Callable[[str], str],
                 stop.set()
                 reason = "OpenAlex credit ran out"
             if reason is None and not accept(item, path):
-                reason = "the PDF did not match this paper and was discarded"
+                reason = "the PDF did not match this paper"
         with lock:
             done[0] += 1
             if reason is None:

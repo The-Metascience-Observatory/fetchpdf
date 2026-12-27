@@ -10,6 +10,7 @@ until an integration run caught it. One definition, one guard.
 
 import html as _html
 import os
+import re
 import unicodedata
 from datetime import datetime, timezone
 from typing import Optional
@@ -88,6 +89,39 @@ def squash(text: str) -> str:
     return "".join(ch for ch in decomposed if ch.isalnum())
 
 
+#: Markup Crossref leaves in titles: MathML (with or without its prefix) and the
+#: JATS/HTML face tags. Named tags only, so "p < 0.05" and "<T> cells" survive.
+_MATH_EDGE_RE = re.compile(r"</?(?:mml:)?math\b[^>]*>", re.IGNORECASE)
+_MATH_ANNOTATION_RE = re.compile(
+    r"<((?:mml:)?annotation(?:-xml)?)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+_TITLE_TAG_RE = re.compile(
+    r"</?(?:mml:[a-z]+|jats:[a-z-]+"
+    r"|m(?:i|n|o|s|row|text|space|sub|sup|subsup|under|over|underover|frac|sqrt"
+    r"|root|style|error|padded|phantom|fenced|enclose|table|tr|td"
+    r"|multiscripts|prescripts)|none|semantics"
+    r"|i|b|u|em|strong|italic|bold|sub|sup|inf|sc|scp|tt|span|br)"
+    r"(?:\s[^>]*)?/?>", re.IGNORECASE)
+
+
+def strip_title_markup(title: str) -> str:
+    """A metadata title as a reader sees it: tags and entities resolved.
+
+    Crossref returns Physical Review titles with raw MathML inside them
+    (`Observation of <mml:math xmlns:mml="http://www.w3.org/...">...`). Compared
+    as is, the tag names and namespace URL count as title text no page prints:
+    of 54 PDFs one batch discarded, 27 had such a title, and a page printing
+    the title perfectly would have scored 0.07-0.57 against a 0.65 floor.
+    """
+    text = _html.unescape(str(title or ""))
+    if "<" in text:
+        # A TeX annotation repeats the formula in a second notation.
+        text = _MATH_ANNOTATION_RE.sub("", text)
+        # Crossref often drops the space between a word and the formula.
+        text = _MATH_EDGE_RE.sub(" ", text)
+        text = _TITLE_TAG_RE.sub("", text)
+    return " ".join(text.split())
+
+
 def matched_fraction(needle: str, haystack: str, min_block: int = 4) -> float:
     """How much of `needle` appears in `haystack`, across ALL matching runs.
 
@@ -139,7 +173,7 @@ def titles_match(a: str, b: str, ratio: float = TITLE_MATCH_RATIO) -> bool:
     """
     import difflib
 
-    left, right = squash(a), squash(b)
+    left, right = squash(strip_title_markup(a)), squash(strip_title_markup(b))
     if not left or not right:
         return False
     if left in right or right in left:

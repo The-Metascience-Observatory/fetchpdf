@@ -12,6 +12,7 @@ import pytest
 
 from conftest import text_pdf
 from fetchpdf.retrieval import pdf_identity
+from fetchpdf.retrieval._util import strip_title_markup
 from fetchpdf.retrieval.pdf_identity import (
     NO_ENGINE,
     NO_REFERENCE,
@@ -114,6 +115,48 @@ def test_html_entity_in_the_crossref_title_still_matches(tmp_path):
         "Moving citizens online: Using salience &amp; message framing to "
         "motivate behavior change")
     assert verdict.state == VERIFIED
+
+
+#: 10.1103/physrevlett.63.16, in the shape Crossref returns it.
+MATHML_TITLE = (
+    'Observation of <mml:math xmlns:mml="http://www.w3.org/1998/Math/MathML" '
+    'display="inline"><mml:mrow><mml:mmultiscripts><mml:mrow><mml:mi mathvariant='
+    '"normal">B</mml:mi></mml:mrow><mml:mprescripts/><mml:none/><mml:mrow><mml:mn>8'
+    '</mml:mn></mml:mrow></mml:mmultiscripts></mml:mrow></mml:math> solar neutrinos '
+    'in the Kamiokande-II detector')
+
+
+@pytest.mark.parametrize("doi_line", [[], ["doi:10.1103/PhysRevLett.63.16"]])
+def test_mathml_in_the_crossref_title_still_matches(tmp_path, doi_line):
+    """Both routes the markup broke: title only, and a printed DOI that was
+    then discounted because the page "lacked" the title."""
+    path = _pdf(tmp_path, "mathml.pdf", [
+        "Observation of 8B solar neutrinos in the Kamiokande-II detector"] + doi_line + PROSE)
+    verdict = verify_pdf_identity(path, "10.1103/physrevlett.63.16", MATHML_TITLE)
+    assert verdict.state == VERIFIED
+
+
+def test_a_different_paper_is_still_refused_under_a_mathml_title(tmp_path):
+    path = _pdf(tmp_path, "other.pdf", [
+        "Search for proton decay into charged leptons"] + PROSE)
+    verdict = verify_pdf_identity(path, "10.1103/physrevlett.63.16", MATHML_TITLE)
+    assert verdict.state == WRONG
+    assert "mml" not in verdict.reason
+
+
+@pytest.mark.parametrize("raw, shown", [
+    (MATHML_TITLE, "Observation of B8 solar neutrinos in the Kamiokande-II detector"),
+    ("Stable<mml:math><mml:mi>Rb</mml:mi></mml:math>Condensates", "Stable Rb Condensates"),
+    ("&lt;math&gt;&lt;mi&gt;x&lt;/mi&gt;&lt;/math&gt; decay", "x decay"),
+    ("<math><semantics><mi>x</mi><annotation encoding='TeX'>\\mathit{x}</annotation>"
+     "</semantics></math> decay", "x decay"),
+    ("H<sub>2</sub>O in <i>E. coli</i>", "H2O in E. coli"),
+    ("Effects at p < 0.05 and q > 0.1", "Effects at p < 0.05 and q > 0.1"),
+    ("The <T> operator", "The <T> operator"),
+    (None, ""),
+])
+def test_strip_title_markup(raw, shown):
+    assert strip_title_markup(raw) == shown
 
 
 def test_ligature_and_accent_do_not_break_the_match(tmp_path):
@@ -921,3 +964,259 @@ def test_xml_at_xml_path_is_still_accepted(tmp_path):
     save = tmp_path / "rec.xml"
     save.write_bytes(b"<article/>")
     assert fpd._accept_downloaded_pdf(str(save), "10.1/x")
+
+
+AGECON_COVER = ["Give to AgEcon Search",
+                "This document is discoverable and free to researchers across the",
+                "globe due to the work of AgEcon Search.",
+                "Papers downloaded from AgEcon Search may be used for non-commercial",
+                "purposes and personal study only."]
+
+
+def _paged_pdf(tmp_path, name, *pages):
+    """A PDF with exactly these pages, each a list of lines ([] = a scan)."""
+    fitz = pytest.importorskip("fitz")
+    document = fitz.open()
+    for lines in pages:
+        page = document.new_page()
+        for n, line in enumerate(lines):
+            page.insert_text((40, 60 + 14 * n), line, fontsize=9)
+    path = tmp_path / name
+    document.save(str(path))
+    return str(path)
+
+
+class TestTextThatSaysNothing:
+    """The right papers one OpenAlex batch deleted as different documents."""
+
+    PAPER = "Trade policy and the Third World metropolis"
+    PAPER_DOI = "10.1016/0304-3878(95)00055-0"
+    #: How NBER w7771 extracts: control codes and symbols, some letters.
+    UNDECODABLE = "\x03\x04 !\"#$ \x05\x06%&'( ab \x07\x08)*+ cde \x0e\x0f,-. "
+
+    def test_a_font_that_does_not_decode_is_unreadable_not_wrong(self, monkeypatch):
+        monkeypatch.setattr(pdf_identity, "_read_text",
+                            lambda *a, **k: self.UNDECODABLE * 80 + "words " * 100)
+        monkeypatch.setattr(pdf_identity._Reader, "has_trailer", lambda self: True)
+        verdict = verify_pdf_identity(b"%PDF", self.PAPER_DOI, self.PAPER)
+        assert verdict.state == UNREADABLE
+
+    @pytest.mark.parametrize("text", [
+        PROSE[0] * 5, "\u0394x \u2264 \u03b1\u00b2 \u2211 \u222b f(x)dx = \u221e " * 30,
+        "\u042d\u0444\u0444\u0435\u043a\u0442 \u0442\u0435\u0440\u0430\u043f\u0438\u0438 " * 30])
+    def test_real_writing_and_mathematics_are_not_undecodable(self, text):
+        assert pdf_identity._garbled_fraction(text) is None
+
+    def test_a_scan_behind_a_repository_cover_is_unreadable_not_wrong(self, tmp_path):
+        path = _paged_pdf(tmp_path, "scan.pdf", AGECON_COVER, [], [])
+        assert verify_pdf_identity(path, self.PAPER_DOI, self.PAPER).state == UNREADABLE
+
+    def test_a_repository_cover_does_not_use_up_a_front_page(self, tmp_path):
+        series = ["Working Paper Series"] + [
+            "The objective of the Institute is to enhance the foundation for growth."] * 8
+        path = _paged_pdf(tmp_path, "p4.pdf", AGECON_COVER, series, series,
+                          [self.PAPER, "Paul Krugman"])
+        assert verify_pdf_identity(path, self.PAPER_DOI, self.PAPER).state == VERIFIED
+
+    def test_a_different_paper_behind_a_repository_cover_is_still_refused(self, tmp_path):
+        path = _paged_pdf(tmp_path, "other.pdf", AGECON_COVER,
+                          ["Milk quotas in the dairy sector"] + [p[:90] for p in PROSE])
+        assert verify_pdf_identity(path, self.PAPER_DOI, self.PAPER).state == WRONG
+
+
+class TestTheTitleReadByOcr:
+    TITLE = "The size of the proton"
+    DOI = "10.1038/nature09250"
+
+    def _recheck(self, monkeypatch, tmp_path, pages, verdict=None):
+        monkeypatch.setattr(pdf_identity, "ocr_pages", lambda source, wanted: iter(pages))
+        path = _pdf(tmp_path, "o.pdf", [])
+        verdict = verdict or pdf_identity.IdentityVerdict(UNREADABLE, "no text")
+        return pdf_identity.recheck_by_ocr(verdict, path, self.DOI, self.TITLE)
+
+    def test_a_title_on_the_page_image_verifies(self, monkeypatch, tmp_path):
+        verdict = self._recheck(monkeypatch, tmp_path, ["LETTERS\nThe size of\nthe prot0n\nR. Pohl"])
+        assert verdict.state == VERIFIED and verdict.signals == ["title-by-ocr"]
+
+    def test_the_titles_words_scattered_over_the_page_do_not(self, monkeypatch, tmp_path):
+        """The paper's own supplement, which OCR first took for the paper."""
+        page = ("2S-2P splitting in muonic hydrogen. The relation between the transition "
+                "energy and the charge radius. " + "Detailed calculation of corrections. " * 5
+                + "The size correction. " + "Of these terms some are recalculated. " * 5
+                + "As the proton has a magnetic moment.")
+        verdict = self._recheck(monkeypatch, tmp_path, [page])
+        assert verdict.state == UNREADABLE and "OCR" in verdict.reason
+
+    def test_it_settles_a_printed_doi_whose_title_is_not_text(self, monkeypatch, tmp_path):
+        wrong = pdf_identity.IdentityVerdict(WRONG, "x", [pdf_identity.DOI_WITHOUT_TITLE])
+        assert self._recheck(monkeypatch, tmp_path, [self.TITLE], wrong).state == VERIFIED
+
+    def test_a_legible_different_paper_is_never_given_to_ocr(self, monkeypatch, tmp_path):
+        wrong = pdf_identity.IdentityVerdict(WRONG, "x")
+        assert self._recheck(monkeypatch, tmp_path, [self.TITLE], wrong) is wrong
+
+    def test_without_tesseract_the_verdict_stands(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("shutil.which", lambda name: None)
+        verdict = pdf_identity.IdentityVerdict(UNREADABLE, "no text")
+        path = _pdf(tmp_path, "n.pdf", [])
+        assert pdf_identity.recheck_by_ocr(verdict, path, self.DOI, self.TITLE) is verdict
+
+
+class TestARejectedPurchase:
+    """A PDF that was paid for is moved aside, not deleted, when refused."""
+
+    URL = "https://content.openalex.org/works/W1.pdf"
+
+    @pytest.fixture(autouse=True)
+    def _run(self, monkeypatch):
+        monkeypatch.setattr(fpd, "_title_for", lambda doi, verbose=False: TITLE)
+        for name in ("_REJECTIONS", "_UNVERIFIED_KEPT", "_UNVERIFIED_WHY"):
+            monkeypatch.setattr(fpd, name, type(getattr(fpd, name))())
+
+    def _wrong(self, tmp_path):
+        return _pdf(tmp_path, "paper.pdf", ["Dietary Guidelines"] + PROSE)
+
+    def test_it_moves_to_rejected_with_its_reason(self, tmp_path, capsys):
+        import csv
+        path = self._wrong(tmp_path)
+        assert not fpd._accept_downloaded_pdf(path, DOI, self.URL, keep_rejected=True)
+        assert not os.path.exists(path)
+        assert (tmp_path / "rejected" / "paper.pdf").exists()
+        with open(tmp_path / "rejected" / "rejected.csv", newline="") as f:
+            row, = csv.DictReader(f)
+        assert row["doi"] == DOI and row["source_url"] == self.URL and TITLE[:20] in row["reason"]
+        capsys.readouterr()
+        fpd._report_rejections()
+        out = capsys.readouterr().out
+        assert "1: neither the DOI nor the title" in out and str(tmp_path / "rejected") in out
+
+    def test_a_free_download_is_still_deleted(self, tmp_path):
+        assert not fpd._accept_downloaded_pdf(self._wrong(tmp_path), DOI, self.URL)
+        assert not (tmp_path / "rejected").exists()
+
+    def _offer(self, monkeypatch, tmp_path):
+        asked = []
+        monkeypatch.setattr(fpd, "resolve_identifier_to_doi", lambda i, verbose=False: i)
+        monkeypatch.setattr(fpd, "_buy_from_openalex",
+                            lambda failed, *a, **k: asked.extend(failed) or [])
+        got = fpd._offer_openalex_content(
+            [DOI, "10.1/new"], lambda doi: str(tmp_path / ("paper.pdf" if doi == DOI else "new.pdf")))
+        return got, asked
+
+    def test_it_is_not_offered_for_sale_twice(self, tmp_path, monkeypatch):
+        fpd._accept_downloaded_pdf(self._wrong(tmp_path), DOI, self.URL, keep_rejected=True)
+        assert self._offer(monkeypatch, tmp_path) == ([], ["10.1/new"])
+        assert (tmp_path / "rejected" / "paper.pdf").exists()
+        assert not (tmp_path / "paper.pdf").exists()
+
+    def test_it_is_recovered_free_once_the_check_accepts_it(self, tmp_path, monkeypatch):
+        (tmp_path / "rejected").mkdir()
+        _pdf(tmp_path / "rejected", "paper.pdf", [TITLE] + PROSE)
+        assert self._offer(monkeypatch, tmp_path) == ([DOI], ["10.1/new"])
+        assert (tmp_path / "paper.pdf").exists()
+        assert not (tmp_path / "rejected" / "paper.pdf").exists()
+
+    def test_an_unreadable_pdf_is_not_blamed_on_crossref(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(pdf_identity, "ocr_pages", lambda *a: iter(()))
+        path = _pdf(tmp_path, "scan.pdf", [""])
+        assert fpd._accept_downloaded_pdf(path, DOI, self.URL, keep_rejected=True)
+        capsys.readouterr()
+        fpd._report_unverified_keeps()
+        out = capsys.readouterr()
+        assert "no readable text" in out.out + out.err
+        assert "Crossref" not in out.out + out.err
+
+
+class TestARetitledArxivCopy:
+    """10.1038/nature13171: published under a title its arXiv copy never had."""
+
+    NATURE_DOI = "10.1038/nature13171"
+    NATURE_TITLE = ("Superconducting quantum circuits at the surface code "
+                    "threshold for fault tolerance")
+    STAMP = "arXiv:1402.4848v1  [quant-ph]  19 Feb 2014"
+    PRINTED = "Logic gates poised for error corrected computing with qubits"
+
+    @staticmethod
+    def _arxiv_says(monkeypatch, answer):
+        asked = []
+        monkeypatch.setattr("fetchpdf.retrieval.resolve.arxiv_declared_dois",
+                            lambda arxiv_id: asked.append(arxiv_id) or answer)
+        return asked
+
+    def _recheck(self, path):
+        first = verify_pdf_identity(path, self.NATURE_DOI, self.NATURE_TITLE)
+        assert first.state == WRONG
+        return pdf_identity.recheck_by_arxiv_stamp(
+            first, path, self.NATURE_DOI, self.NATURE_TITLE)
+
+    def test_it_is_accepted_when_arxiv_names_the_doi(self, tmp_path, monkeypatch):
+        asked = self._arxiv_says(monkeypatch, {self.NATURE_DOI})
+        path = _pdf(tmp_path, "a.pdf", [self.STAMP, self.PRINTED] + PROSE)
+        assert self._recheck(path).state == VERIFIED
+        assert asked == ["1402.4848"]
+
+    @pytest.mark.parametrize("declared", [set(), {"10.1038/another"}])
+    def test_it_is_refused_when_arxiv_names_no_or_another_doi(
+            self, tmp_path, monkeypatch, declared):
+        self._arxiv_says(monkeypatch, declared)
+        path = _pdf(tmp_path, "b.pdf", [self.STAMP, self.PRINTED] + PROSE)
+        assert self._recheck(path).state == WRONG
+
+    @pytest.mark.parametrize("line", [
+        "[12] R. Barends et al., arXiv:1402.4848v1 [quant-ph] 19 Feb 2014",
+        "arXiv:1402.4848",
+        "arXiv:1402.4848v1 [quant-ph], see also",
+    ])
+    def test_a_citation_of_the_preprint_is_not_a_stamp(self, tmp_path, monkeypatch, line):
+        asked = self._arxiv_says(monkeypatch, {self.NATURE_DOI})
+        path = _pdf(tmp_path, "c.pdf", [self.PRINTED, line] + PROSE)
+        assert self._recheck(path).state == WRONG
+        assert asked == []
+
+    def test_a_pre_2007_stamp_is_read(self, tmp_path):
+        path = _pdf(tmp_path, "d.pdf", ["arXiv:hep-ex/9503002v2  3 Mar 1995"] + PROSE)
+        assert pdf_identity.stamped_arxiv_id(path) == "hep-ex/9503002"
+
+    def test_a_stamp_alone_on_an_artwork_cover_is_read(self, tmp_path):
+        """10.1088/1361-6471/abbd48: the stamp is all the text page 1 has."""
+        path = _pdf(tmp_path, "g.pdf", ["arXiv:2008.04323v1  [astro-ph.HE]  10 Aug 2020"])
+        assert pdf_identity.stamped_arxiv_id(path) == "2008.04323"
+
+    def test_the_file_is_kept_unverified_when_arxiv_is_unreachable(
+            self, tmp_path, monkeypatch):
+        self._arxiv_says(monkeypatch, None)
+        monkeypatch.setattr(fpd, "_title_for", lambda doi, verbose=False: self.NATURE_TITLE)
+        path = _pdf(tmp_path, "e.pdf", [self.STAMP, self.PRINTED] + PROSE)
+        assert fpd._accept_downloaded_pdf(path, self.NATURE_DOI)
+        assert self.NATURE_DOI in fpd.unverified_records()
+        assert os.path.exists(path)
+
+    def test_the_download_path_keeps_it(self, tmp_path, monkeypatch):
+        self._arxiv_says(monkeypatch, {self.NATURE_DOI})
+        monkeypatch.setattr(fpd, "_title_for", lambda doi, verbose=False: self.NATURE_TITLE)
+        path = _pdf(tmp_path, "f.pdf", [self.STAMP, self.PRINTED] + PROSE)
+        assert fpd._accept_downloaded_pdf(path, self.NATURE_DOI)
+
+
+def test_arxiv_declared_dois_reads_the_record_and_never_caches_a_failure(monkeypatch):
+    from fetchpdf.retrieval import resolve
+
+    monkeypatch.setattr(resolve, "_ARXIV_DOIS_MEMO", {})
+    monkeypatch.setattr("fetchpdf.retrieval.ratelimit.HostRateLimiter.acquire",
+                        lambda self, host: 0.0)
+    monkeypatch.setattr("fetchpdf.retrieval.ratelimit.HostRateLimiter.penalize",
+                        lambda self, host, seconds: None)
+
+    class Reply:
+        def __init__(self, status, body=b""):
+            self.status_code, self.content = status, body
+
+    feed = (b'<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
+            b'<id>http://arxiv.org/abs/1402.4848v1</id>'
+            b'<x:doi xmlns:x="http://arxiv.org/schemas/atom">10.1038/NATURE13171 10.1/erratum'
+            b'</x:doi></entry></feed>')
+    replies = [Reply(429), Reply(503), Reply(200, feed)]
+    monkeypatch.setattr("requests.get", lambda *a, **k: replies.pop(0))
+    assert resolve.arxiv_declared_dois("1402.4848") is None
+    assert resolve.arxiv_declared_dois("1402.4848v1") == {"10.1038/nature13171", "10.1/erratum"}
+    assert resolve.arxiv_declared_dois("1402.4848") == {"10.1038/nature13171", "10.1/erratum"}

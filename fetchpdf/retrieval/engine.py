@@ -481,6 +481,8 @@ def _validate_for_tier(artifact: Artifact, ctx, ids=None) -> ValidationResult:
             article_arxiv_id,
             article_pages,
             article_title,
+            recheck_by_arxiv_stamp,
+            recheck_by_ocr,
             verify_pdf_identity,
         )
 
@@ -511,6 +513,13 @@ def _validate_for_tier(artifact: Artifact, ctx, ids=None) -> ValidationResult:
                     artifact.content, ids.doi, title,
                     pages=article_pages(ids),
                     arxiv_id=article_arxiv_id(ids),
+                    reference_chars=ctx.scratch.get("structured_text_chars"),
+                )
+        if ids is not None:
+            for recheck in (recheck_by_arxiv_stamp, recheck_by_ocr):
+                verdict = recheck(
+                    verdict, artifact.content, ids.doi, article_title(ids),
+                    pages=article_pages(ids),
                     reference_chars=ctx.scratch.get("structured_text_chars"),
                 )
         if not verdict.ok:

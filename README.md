@@ -452,7 +452,8 @@ deliberately if you want only the retries.
 
 FetchPDF checks downloaded PDFs for article identity and signs of truncation,
 then tries other candidates when a file is rejected. If metadata cannot be
-retrieved, the PDF is kept and reported as unverified.
+retrieved, or the PDF has no readable text, it is kept and reported as
+unverified. Installing `tesseract` lets FetchPDF read the title off scanned pages.
 
 When a PDF is unavailable, FetchPDF tries XML or HTML full text automatically.
 Use `--no-xml-fallback` to disable this fallback.
