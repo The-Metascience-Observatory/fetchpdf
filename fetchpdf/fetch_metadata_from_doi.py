@@ -168,6 +168,9 @@ def fetch_metadata_from_doi(doi, email=None, delay=0.2):
 
     # ---------- 5️⃣ Europe PMC ----------
     try:
+        from ._hostdown import is_down
+        if is_down("https://www.ebi.ac.uk/europepmc/"):
+            raise requests.exceptions.ConnectionError("Europe PMC marked down this run")
         r = requests.get(
             f"https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=DOI:{doi}&format=json",
             timeout=10,

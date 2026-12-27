@@ -28,6 +28,7 @@ from requests.exceptions import (
 )
 
 from . import blocked as _blocked
+from .. import _hostdown
 from .._env import EMAIL as _DEFAULT_EMAIL
 from .._http import USER_AGENT
 from .ratelimit import HostRateLimiter
@@ -263,7 +264,11 @@ class HttpClient:
 
         backoff = 0.5
         last_error = ""
-        for attempt in range(max(1, retries)):
+        timed_out = False
+        attempts = max(1, retries)
+        if _hostdown.is_down(url):
+            attempts, last_error = 0, "host marked down this run"
+        for attempt in range(attempts):
             self.limiter.acquire(host)
             started = time.monotonic()
             try:
@@ -333,13 +338,17 @@ class HttpClient:
                 )
             except self._TRANSIENT as e:
                 last_error = _error_text(e)
+                timed_out = isinstance(e, (Timeout, _ReqConnErr))
                 if attempt < retries - 1:
                     time.sleep(backoff * (2 ** attempt))
                     continue
             except Exception as e:  # malformed URL, bad encoding, ...
                 last_error = _error_text(e)
+                timed_out = False
                 break
 
+        if timed_out:
+            _hostdown.note_unreachable(url)
         if self.verbose:
             print(f"    {host} unreachable: {last_error}")
         return Response(

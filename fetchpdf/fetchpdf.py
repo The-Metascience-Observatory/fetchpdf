@@ -951,6 +951,9 @@ def _get_with_retries(url, timeout=15, retries=3, backoff=0.5, **kwargs):
     if every attempt fails.
     """
     from requests.exceptions import ConnectionError as _ReqConnErr, Timeout, ChunkedEncodingError
+    from . import _hostdown
+    if _hostdown.is_down(url):
+        raise _ReqConnErr(f"skipped: host marked down this run ({url[:60]})")
     last_exc = None
     for attempt in range(retries):
         try:
@@ -959,6 +962,8 @@ def _get_with_retries(url, timeout=15, retries=3, backoff=0.5, **kwargs):
             last_exc = e
             if attempt < retries - 1:
                 time.sleep(backoff * (2 ** attempt))
+    if isinstance(last_exc, (_ReqConnErr, Timeout)):
+        _hostdown.note_unreachable(url)
     raise last_exc
 
 

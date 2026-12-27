@@ -48,6 +48,17 @@ def _no_retry_waits(monkeypatch):
         monkeypatch.setattr(module, "time", _NoWaitTime())
 
 
+@pytest.fixture(autouse=True)
+def _hosts_up():
+    """Offline, every Europe PMC call is unreachable and would mark the host
+    down for the tests that run after it in the same worker."""
+    from fetchpdf import _hostdown
+
+    _hostdown.reset()
+    yield
+    _hostdown.reset()
+
+
 # optionalhook: without pytest-xdist installed this hook is unknown, and pytest
 # would refuse to start rather than run serially (`-o addopts=""`).
 @pytest.hookimpl(optionalhook=True)
