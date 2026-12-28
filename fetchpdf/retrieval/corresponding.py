@@ -265,9 +265,10 @@ def from_pdf(path: str) -> Optional[Contact]:
     pypdf rather than a pdftotext subprocess: pure Python, so this works on
     Windows and needs no external binary.
     """
-    try:
-        from pypdf import PdfReader
-    except ImportError:
+    from .pdf_text import _pypdf
+
+    PdfReader = _pypdf()
+    if PdfReader is None:
         return None
     try:
         reader = PdfReader(path)

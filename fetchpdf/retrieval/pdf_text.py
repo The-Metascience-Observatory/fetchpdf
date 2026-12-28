@@ -26,6 +26,7 @@ pypdf is the fallback already used by `corresponding.from_pdf`, so a machine
 set up for that keeps working here.
 """
 
+import logging
 import os
 from typing import Optional, Tuple
 
@@ -86,9 +87,24 @@ def _pypdf():
     """pypdf if installed, else None."""
     try:
         from pypdf import PdfReader
-        return PdfReader
     except ImportError:
         return None
+    _quiet_pypdf()
+    return PdfReader
+
+
+def _quiet_pypdf() -> None:
+    """Keep pypdf's per-font and per-object warnings off the user's terminal.
+
+    It logs one for every oddity in a PDF ("fontTools is required to fully parse
+    the encoding...", "Multiple definitions in dictionary..."), and with no
+    logging set up Python prints them to stderr, where they read as failures.
+    What matters about a file is judged and reported by pdf_identity. A level
+    the calling program has set itself is left alone.
+    """
+    logger = logging.getLogger("pypdf")
+    if logger.level == logging.NOTSET:
+        logger.setLevel(logging.ERROR)
 
 
 def engine_status() -> Tuple[Optional[str], str]:
