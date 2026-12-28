@@ -208,6 +208,10 @@ _SUBTITLE_MEMO = {}
 #: by the grey last resorts to skip Sci-Hub for papers it cannot have: measured
 #: 2026-09-02 over ~550 attempts, papers issued 2023 or later hit 2 times in 93.
 _YEAR_MEMO = {}
+
+#: DOI -> pdf_identity.record_facts: authors, journal, volume, page, year. Read
+#: only when a PDF is about to be refused.
+_RECORD_MEMO = {}
 _TITLE_LOCK = threading.Lock()
 
 #: DOIs whose metadata we could not ASK for -- a 429, a timeout, a DNS blip --
@@ -415,6 +419,24 @@ def _remember_title(doi: str, title, page_range=None, year=None, subtitle=None) 
         _METADATA_UNAVAILABLE.discard(key)
 
 
+def _remember_record(doi: str, message) -> dict:
+    from .retrieval.pdf_identity import record_facts
+    with _TITLE_LOCK:
+        return _RECORD_MEMO.setdefault(doi.strip().lower(), record_facts(message))
+
+
+def _record_for(doi: str, verbose=False) -> dict:
+    """This DOI's `record_facts`: from the memo, else one Crossref call, else {}.
+    A failed lookup is not cached."""
+    with _TITLE_LOCK:
+        known = _RECORD_MEMO.get((doi or "").strip().lower())
+    if known is not None or not doi:
+        return known or {}
+    message = _crossref_get(f"https://api.crossref.org/works/{doi.strip().lower()}",
+                            verbose=verbose)
+    return {} if message is None else _remember_record(doi, message)
+
+
 def prime_record_metadata(dois, verbose=False) -> int:
     """Fetch titles and page ranges for a whole batch, ~50 DOIs per request.
 
@@ -443,7 +465,8 @@ def prime_record_metadata(dois, verbose=False) -> int:
         message = _crossref_get(
             "https://api.crossref.org/works",
             params={"filter": ",".join("doi:" + d for d in chunk),
-                    "select": "DOI,title,subtitle,page,issued", "rows": len(chunk)},
+                    "select": "DOI,title,subtitle,page,issued,author,volume,"
+                              "container-title,article-number", "rows": len(chunk)},
             timeout=45, verbose=verbose,
         )
         if message is None:
@@ -455,6 +478,7 @@ def prime_record_metadata(dois, verbose=False) -> int:
             if not doi:
                 continue
             answered.add(doi)
+            _remember_record(doi, item)
             titles = item.get("title") or []
             if titles:
                 _remember_title(doi, titles[0], item.get("page"), _issued_year(item),
@@ -494,6 +518,7 @@ def _title_for(doi: str, verbose=False) -> str:
         return ""
     titles = message.get("title") or []
     if titles:
+        _remember_record(key, message)
         _remember_title(key, titles[0], message.get("page"), _issued_year(message),
                         subtitle=message.get("subtitle") or [])
         return strip_title_markup(titles[0])
@@ -587,6 +612,8 @@ _UNVERIFIED_LOCK = threading.Lock()
 _UNREADABLE_WHY = "no readable text (a scan, or a font that does not decode): open them to check"
 _UNREACHABLE_WHY = "the title or arXiv record could not be looked up: re-run them later"
 _NO_REFERENCE_WHY = "no title is known for the DOI, and the PDF does not print it"
+_AUTHORS_ONLY_WHY = ("the authors match but the title does not (usually a preprint that was "
+                     "retitled): open them to check")
 _UNVERIFIED_WHY = {}
 
 #: (doi, why, where the file was moved or "") for each PDF refused this run,
@@ -732,7 +759,8 @@ def _move_to_rejected(save_path: str, doi: str, url: str, reason: str) -> str:
 
 def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=False,
                            quiet_reject: bool = False,
-                           keep_rejected: bool = False) -> bool:
+                           keep_rejected: bool = False,
+                           by_authors: Optional[bool] = None) -> bool:
     """True if the bytes just written are this DOI's paper. Deletes them if not
     -- or, with *keep_rejected* (a PDF that was paid for), moves them to
     rejected/ beside it.
@@ -752,6 +780,11 @@ def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=Fals
     ends in .pdf -- where a refusal is the check doing its routine job, not
     news. ashpublications.org links its job-ads PDF from every article page,
     and every Blood fetch that reached the scraper warned about it.
+
+    `by_authors` keeps, unverified, a PDF whose authors match and whose title
+    does not. It defaults to `keep_rejected`, the paid downloads: they have no
+    next candidate, while a free route that took a sibling paper by the same
+    group would stop looking for the right one.
     """
     if not save_path or not os.path.exists(save_path):
         return False
@@ -785,8 +818,9 @@ def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=Fals
     if not (doi or "").strip().startswith("10."):
         return True
 
-    from .retrieval.pdf_identity import (DOI_WITHOUT_TITLE, NO_REFERENCE, TRUNCATED,
-                                         WALL, WRONG, recheck_by_arxiv_stamp,
+    from .retrieval.pdf_identity import (AUTHORS_ONLY, DOI_WITHOUT_TITLE, NO_REFERENCE,
+                                         PLACEHOLDER_TITLE, TRUNCATED, WALL, WRONG,
+                                         recheck_by_arxiv_stamp, recheck_by_authors,
                                          recheck_by_ocr, verify_pdf_identity)
     from .retrieval.resolve import arxiv_id_from_doi
 
@@ -795,8 +829,12 @@ def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=Fals
         page_range = _PAGES_MEMO.get((doi or "").strip().lower(), "")
     verdict = verify_pdf_identity(save_path, doi, title, pages=page_range,
                                   arxiv_id=arxiv_id_from_doi(doi))
-    verdict = recheck_by_arxiv_stamp(verdict, save_path, doi, title, pages=page_range)
+    record = _record_for(doi, verbose=verbose) if verdict.state == WRONG else {}
+    verdict = recheck_by_arxiv_stamp(verdict, save_path, doi, title, pages=page_range,
+                                     record=record)
     verdict = recheck_by_ocr(verdict, save_path, doi, title, pages=page_range)
+    if keep_rejected if by_authors is None else by_authors:
+        verdict = recheck_by_authors(verdict, save_path, record, pages=page_range)
     _note_identity(save_path, verdict.state, verdict.reason)
     if verdict.ok:
         return True
@@ -824,7 +862,11 @@ def _accept_downloaded_pdf(save_path: str, doi: str, url: str = "", verbose=Fals
     # does not apply to it.
     if verdict.state != WALL and (
             verdict.state not in (WRONG, TRUNCATED) or _metadata_was_unavailable(doi)):
-        if _metadata_was_unavailable(doi) or (verdict.state == NO_REFERENCE and title):
+        if AUTHORS_ONLY in verdict.signals:
+            why = _AUTHORS_ONLY_WHY
+        elif PLACEHOLDER_TITLE in verdict.signals:
+            why = _NO_REFERENCE_WHY
+        elif _metadata_was_unavailable(doi) or (verdict.state == NO_REFERENCE and title):
             why = _UNREACHABLE_WHY
         elif verdict.state == NO_REFERENCE:
             why = _NO_REFERENCE_WHY
@@ -7868,14 +7910,15 @@ def _offer_openalex_content(failed, save_path_for, verbose=False, announce_none=
         except OSError:
             rest.append(ident)
             continue
-        if _accept_downloaded_pdf(path, _judge_as(doi), verbose=verbose, quiet_reject=True):
+        if _accept_downloaded_pdf(path, _judge_as(doi), verbose=verbose, quiet_reject=True,
+                                  by_authors=True):
             _unlink_quietly(old)
             recovered.append(ident)
         else:
             still_rejected.append(doi)
     if recovered:
         print(f"\n📚 {len(recovered)} PDF(s) bought from OpenAlex and rejected before "
-              f"now pass the check; nothing was charged.")
+              f"are accepted now; nothing was charged.")
     if still_rejected:
         print(f"\n📚 Not offering {len(still_rejected)} OpenAlex PDF(s) already bought and "
               f"rejected. They are in {REJECTED_DIR}/; delete one to buy it again.")

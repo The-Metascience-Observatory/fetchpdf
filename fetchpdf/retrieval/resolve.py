@@ -94,6 +94,8 @@ def arxiv_id_from_doi(doi: Optional[str]) -> Optional[str]:
 
 #: arXiv id -> the DOIs its record declares. Answers only, never failures.
 _ARXIV_DOIS_MEMO = {}
+#: arXiv id -> the journal citation in the same record, filled with it.
+_ARXIV_JOURNAL_REFS = {}
 
 
 def arxiv_declared_dois(arxiv_id: str) -> Optional[set]:
@@ -139,9 +141,20 @@ def arxiv_declared_dois(arxiv_id: str) -> Optional[set]:
             for node in entry.iter("{http://arxiv.org/schemas/atom}doi"):
                 # One field can hold several: a paper and its erratum.
                 dois.update(normalise_doi(d) for d in re.split(r"[\s,;]+", node.text or "") if d)
+            _ARXIV_JOURNAL_REFS[base] = " ".join((entry.findtext(
+                "{http://arxiv.org/schemas/atom}journal_ref") or "").split())
         _ARXIV_DOIS_MEMO[base] = dois
         return dois
     return None
+
+
+def arxiv_journal_ref(arxiv_id: str) -> str:
+    """The journal citation in arXiv's record ("Nature 422, 289 - 292 (2003)"),
+    "" if it has none. Free after `arxiv_declared_dois`, which fetches it."""
+    base = re.sub(r"v\d+$", "", str(arxiv_id or "").strip())
+    if base not in _ARXIV_JOURNAL_REFS:
+        arxiv_declared_dois(base)
+    return _ARXIV_JOURNAL_REFS.get(base, "")
 
 
 def arxiv_id_in(*values) -> Optional[str]:

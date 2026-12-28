@@ -1051,9 +1051,32 @@ class TestTheTitleReadByOcr:
         wrong = pdf_identity.IdentityVerdict(WRONG, "x", [pdf_identity.DOI_WITHOUT_TITLE])
         assert self._recheck(monkeypatch, tmp_path, [self.TITLE], wrong).state == VERIFIED
 
-    def test_a_legible_different_paper_is_never_given_to_ocr(self, monkeypatch, tmp_path):
+    def test_a_clean_text_layer_that_is_not_what_the_page_shows(self, monkeypatch, tmp_path):
+        """10.1101/gad.1.7.672 extracts as "E1ectr0ph0ret1c 5eparat10n"."""
         wrong = pdf_identity.IdentityVerdict(WRONG, "x")
-        assert self._recheck(monkeypatch, tmp_path, [self.TITLE], wrong) is wrong
+        assert self._recheck(monkeypatch, tmp_path, [self.TITLE], wrong).state == VERIFIED
+
+    def test_a_partial_title_does_not_overturn_a_plain_refusal(self, monkeypatch, tmp_path):
+        wrong = pdf_identity.IdentityVerdict(WRONG, "x")
+        page = ["Notes on the size of the pion"]
+        assert self._recheck(monkeypatch, tmp_path, page, wrong).state == WRONG
+        assert self._recheck(monkeypatch, tmp_path, page).state == VERIFIED
+
+    def test_a_bound_scan_is_read_past_its_cover_and_endpapers(self, monkeypatch, tmp_path):
+        pages = ["", "", "MIT LIBRARIES", "", "", "", self.TITLE]
+        monkeypatch.setattr(pdf_identity, "ocr_pages",
+                            lambda source, wanted: (pages[i] for i in wanted))
+        path = _pdf(tmp_path, "bound.pdf", [])
+        for state, expected in ((UNREADABLE, VERIFIED), (WRONG, WRONG)):
+            verdict = pdf_identity.IdentityVerdict(state, "x")
+            assert pdf_identity.recheck_by_ocr(
+                verdict, path, self.DOI, self.TITLE).state == expected
+
+    def test_a_placeholder_title_is_not_looked_for(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(pdf_identity, "ocr_pages", lambda *a: iter(["Review Article"]))
+        verdict = pdf_identity.IdentityVerdict(UNREADABLE, "x")
+        path = _pdf(tmp_path, "p.pdf", [])
+        assert pdf_identity.recheck_by_ocr(verdict, path, self.DOI, "Review Article") is verdict
 
     def test_without_tesseract_the_verdict_stands(self, monkeypatch, tmp_path):
         monkeypatch.setattr("shutil.which", lambda name: None)
@@ -1143,6 +1166,10 @@ class TestARetitledArxivCopy:
                             lambda arxiv_id: asked.append(arxiv_id) or answer)
         return asked
 
+    @pytest.fixture(autouse=True)
+    def _no_journal_ref(self, monkeypatch):
+        monkeypatch.setattr("fetchpdf.retrieval.resolve.arxiv_journal_ref", lambda arxiv_id: "")
+
     def _recheck(self, path):
         first = verify_pdf_identity(path, self.NATURE_DOI, self.NATURE_TITLE)
         assert first.state == WRONG
@@ -1161,6 +1188,27 @@ class TestARetitledArxivCopy:
         self._arxiv_says(monkeypatch, declared)
         path = _pdf(tmp_path, "b.pdf", [self.STAMP, self.PRINTED] + PROSE)
         assert self._recheck(path).state == WRONG
+
+    NATURE_RECORD = {"journal": "Nature", "volume": "508", "page": "500-503", "year": "2014"}
+
+    @pytest.mark.parametrize("journal_ref, declared, state", [
+        ("Nature 508, 500 - 503 (2014)", set(), VERIFIED),
+        ("Nature 508, 500 - 503 (2014)", {"10.1038/another"}, WRONG),
+        ("Nature 508, 499 (2014)", set(), WRONG),
+        ("Phys. Rev. B 508, 500 (2014)", set(), WRONG),
+        ("", set(), WRONG),
+    ])
+    def test_arxivs_journal_citation_stands_in_for_a_doi_it_does_not_list(
+            self, tmp_path, monkeypatch, journal_ref, declared, state):
+        """10.1038/nature01475, whose arXiv record has a citation and no DOI."""
+        self._arxiv_says(monkeypatch, declared)
+        monkeypatch.setattr("fetchpdf.retrieval.resolve.arxiv_journal_ref",
+                            lambda arxiv_id: journal_ref)
+        path = _pdf(tmp_path, "j.pdf", [self.STAMP, self.PRINTED] + PROSE)
+        first = verify_pdf_identity(path, self.NATURE_DOI, self.NATURE_TITLE)
+        assert pdf_identity.recheck_by_arxiv_stamp(
+            first, path, self.NATURE_DOI, self.NATURE_TITLE,
+            record=self.NATURE_RECORD).state == state
 
     @pytest.mark.parametrize("line", [
         "[12] R. Barends et al., arXiv:1402.4848v1 [quant-ph] 19 Feb 2014",
@@ -1202,6 +1250,7 @@ def test_arxiv_declared_dois_reads_the_record_and_never_caches_a_failure(monkeyp
     from fetchpdf.retrieval import resolve
 
     monkeypatch.setattr(resolve, "_ARXIV_DOIS_MEMO", {})
+    monkeypatch.setattr(resolve, "_ARXIV_JOURNAL_REFS", {})
     monkeypatch.setattr("fetchpdf.retrieval.ratelimit.HostRateLimiter.acquire",
                         lambda self, host: 0.0)
     monkeypatch.setattr("fetchpdf.retrieval.ratelimit.HostRateLimiter.penalize",
@@ -1214,9 +1263,104 @@ def test_arxiv_declared_dois_reads_the_record_and_never_caches_a_failure(monkeyp
     feed = (b'<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
             b'<id>http://arxiv.org/abs/1402.4848v1</id>'
             b'<x:doi xmlns:x="http://arxiv.org/schemas/atom">10.1038/NATURE13171 10.1/erratum'
-            b'</x:doi></entry></feed>')
+            b'</x:doi><x:journal_ref xmlns:x="http://arxiv.org/schemas/atom">Nature 508,\n 500'
+            b'</x:journal_ref></entry></feed>')
     replies = [Reply(429), Reply(503), Reply(200, feed)]
     monkeypatch.setattr("requests.get", lambda *a, **k: replies.pop(0))
     assert resolve.arxiv_declared_dois("1402.4848") is None
     assert resolve.arxiv_declared_dois("1402.4848v1") == {"10.1038/nature13171", "10.1/erratum"}
     assert resolve.arxiv_declared_dois("1402.4848") == {"10.1038/nature13171", "10.1/erratum"}
+    assert resolve.arxiv_journal_ref("1402.4848v1") == "Nature 508, 500"
+
+
+class TestARetitledPaperByTheSameAuthors:
+    """10.1073/pnas.1920039117 was posted as "How neurons move during action
+    potentials": no signal but its seven authors."""
+
+    TITLE = ("High-speed interferometric imaging reveals dynamics of neuronal "
+             "deformation during the action potential")
+    RECORD = {"authors": ["Ling", "Boyle", "Zuckerman", "Palanker"]}
+    BYLINE = "Tong Ling1,2, Kevin C. Boyle3, Valentina Zuckerman1 and Daniel Palanker1"
+
+    def _judge(self, tmp_path, lines, record=None, pages=""):
+        path = _pdf(tmp_path, "r.pdf", lines + PROSE)
+        first = verify_pdf_identity(path, DOI, self.TITLE, pages=pages)
+        return pdf_identity.recheck_by_authors(first, path, record or self.RECORD, pages=pages)
+
+    def test_it_is_kept_but_never_verified(self, tmp_path):
+        verdict = self._judge(tmp_path, ["How neurons move", self.BYLINE])
+        assert verdict.state == pdf_identity.NO_REFERENCE
+        assert verdict.signals == [pdf_identity.AUTHORS_ONLY]
+
+    @pytest.mark.parametrize("heading", [
+        "Supplementary Information", "Online Appendix for the paper", "SUPPORTING INFORMATION"])
+    def test_a_supplement_carries_the_authors_and_is_still_refused(self, tmp_path, heading):
+        assert self._judge(tmp_path, [heading, self.BYLINE]).state == WRONG
+
+    def test_a_paper_that_mentions_its_supplement_is_not_one(self, tmp_path):
+        body = ["A line of the introduction."] * 14 + [
+            "and Y axes (Supplementary Information). We benchmark X and Y axis gates"]
+        verdict = self._judge(tmp_path, ["How neurons move", self.BYLINE] + body)
+        assert verdict.state == pdf_identity.NO_REFERENCE
+
+    @pytest.mark.parametrize("authors", [
+        ["Ling"],                                       # one shared author is no fingerprint
+        ["Ling", "Boyle", "Ortiz", "Nakamura"],         # half the team
+        ["Ling", "Boyle", "Zuckerman", "Palanker"] * 10,  # a collaboration's list
+        []])
+    def test_too_few_too_many_or_other_authors_do_not_count(self, tmp_path, authors):
+        verdict = self._judge(tmp_path, ["How neurons move", self.BYLINE], {"authors": authors})
+        assert verdict.state == WRONG
+
+    def test_a_fragment_is_still_refused(self, tmp_path):
+        verdict = self._judge(tmp_path, ["How neurons move", self.BYLINE], pages="100-139")
+        assert verdict.state == WRONG
+
+    def test_accented_names_match_however_they_extract(self):
+        words = pdf_identity._name_words
+        assert words("Barna\u00b4s1,2") == words("Barna\u015b")
+        assert set(words("V. Mart\u00b4\u0131n-Mayor")) >= {"mayor"}
+
+    def test_only_a_paid_download_is_kept_on_its_authors(self, tmp_path, monkeypatch, capsys):
+        """A free route has more candidates to try, and must go on to them."""
+        monkeypatch.setattr(fpd, "_title_for", lambda doi, verbose=False: self.TITLE)
+        monkeypatch.setattr(fpd, "_record_for", lambda doi, verbose=False: self.RECORD)
+        monkeypatch.setattr(pdf_identity, "ocr_pages", lambda *a: iter(()))
+        for name in ("_REJECTIONS", "_UNVERIFIED_KEPT", "_UNVERIFIED_WHY"):
+            monkeypatch.setattr(fpd, name, type(getattr(fpd, name))())
+        lines = ["How neurons move", self.BYLINE] + PROSE
+        assert not fpd._accept_downloaded_pdf(_pdf(tmp_path, "free.pdf", lines), DOI)
+        assert fpd._accept_downloaded_pdf(_pdf(tmp_path, "paid.pdf", lines), DOI,
+                                          keep_rejected=True)
+        capsys.readouterr()
+        fpd._report_unverified_keeps()
+        assert "the authors match but the title does not" in capsys.readouterr().out
+
+
+class TestAShortFileThatIsTheWholePaper:
+    def test_first_and_last_folios_outweigh_the_page_count(self, tmp_path):
+        """10.2144/01303st06: five pages, numbered 544 to 554 around the adverts."""
+        path = _paged_pdf(tmp_path, "tev.pdf", [TITLE, *PROSE, "544 BioTechniques"], ["x"], ["x"],
+                          ["x"], ["References", "554 BioTechniques Vol. 30, No. 3 (2001)"])
+        assert verify_pdf_identity(path, DOI, TITLE, pages="544-554").state == VERIFIED
+        assert verify_pdf_identity(path, DOI, TITLE, pages="544-564").state == TRUNCATED
+
+    def test_a_one_page_preview_that_prints_the_range_is_a_fragment(self, tmp_path):
+        path = _paged_pdf(tmp_path, "one.pdf", ["Anim. Behav., 1989, 37, 850-859", TITLE, *PROSE])
+        assert verify_pdf_identity(path, DOI, TITLE, pages="850-859").state == TRUNCATED
+
+    @pytest.mark.parametrize("stamp, pages, state", [
+        (True, "1-10", VERIFIED), (False, "1-10", TRUNCATED), (True, "1-20", TRUNCATED)])
+    def test_an_arxiv_manuscript_may_be_shorter_than_print(self, tmp_path, stamp, pages, state):
+        top = ["arXiv:cond-mat/9906076v2  23 Nov 1999"] if stamp else []
+        path = _paged_pdf(tmp_path, "m.pdf", top + [TITLE, *PROSE], ["x"], ["x"], ["x"])
+        assert verify_pdf_identity(path, DOI, TITLE, pages=pages).state == state
+
+
+@pytest.mark.parametrize("title, placeholder", [
+    ("Review Article", True), ("ARTICLE", True), ("Untitled", True),
+    ("Review of Particle Physics", False), ("Paper money", False), ("Editorial", False)])
+def test_a_title_that_names_a_section_identifies_nothing(tmp_path, title, placeholder):
+    path = _pdf(tmp_path, "s.pdf", ["Studies of hadronic event structure"] + PROSE)
+    verdict = verify_pdf_identity(path, DOI, title)
+    assert (verdict.state == pdf_identity.NO_REFERENCE) is placeholder

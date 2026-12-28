@@ -290,6 +290,52 @@ _FILENAME_TITLE_RE = re.compile(
 )
 
 
+#: A record title that names a section of the journal, not the paper: Crossref
+#: has "Review Article" for 10.1016/s0370-1573(04)00275-3, a 141-page L3 report.
+#: It identifies nothing, so it is treated as no title.
+_PLACEHOLDER_TITLE_RE = re.compile(
+    r"^\W*(?:(?:(?:original|regular|research|review|full|short)\s+)?"
+    r"(?:articles?|papers?|communications?)|untitled|no\s+title|title)\W*$",
+    re.IGNORECASE,
+)
+
+#: Pages OCR reads when the PDF has no usable text at all. More than TITLE_PAGES
+#: because a bound library copy opens with its cover, endpapers and stamps: in
+#: eleven MIT working papers scanned for the Internet Archive the title came on
+#: page 5 or page 7.
+OCR_SCAN_PAGES = 7
+
+#: An arXiv copy is a whole manuscript, set tighter than a small-format journal:
+#: 10.1023/a:1018607809852 is 48 pages on arXiv and 102 in J. Stat. Phys.
+ARXIV_TRUNCATION_RATIO = 1 / 3
+
+#: A file shorter than this cannot show it is complete by its folios: a one-page
+#: preview prints the whole range in its header.
+FOLIO_MIN_PAGES = 3
+
+#: The authors stand in for a changed title only when there are enough of them
+#: to be a fingerprint (two papers cited here share their single author with the
+#: wrong file), and few enough to be a team: a collaboration such as L3 prints
+#: one list on hundreds of papers.
+AUTHORS_MIN = 3
+AUTHORS_MAX = 30
+AUTHORS_MATCH_MIN = 0.75
+
+#: The signal on a file kept because its authors match and its title does not.
+AUTHORS_ONLY = "authors-match-title-differs"
+#: The signal when the record's own title is a placeholder.
+PLACEHOLDER_TITLE = "placeholder-title"
+
+_SUPPLEMENT_WORDS = (
+    r"(?:supplement(?:s|al|ary)?\b|supporting\s+(?:online\s+)?(?:information|material)"
+    r"|(?:online|web|internet|technical|data)\s+appendix|reporting\s+(?:summary|checklist))")
+_SUPPLEMENT_RE = re.compile(_SUPPLEMENT_WORDS, re.IGNORECASE)
+_SUPPLEMENT_HEADING_RE = re.compile(
+    r"^[\W\d]*" + _SUPPLEMENT_WORDS + r"[\w \t]{0,20}[\W\d]*$", re.IGNORECASE | re.MULTILINE)
+#: Lines at the top of page 1 where any mention of a supplement is its heading.
+#: Lower down it is the paper referring to one.
+SUPPLEMENT_HEAD_LINES = 12
+
 #: The signal on a WRONG verdict whose PDF prints the DOI as its own but shows no
 #: title in its text: a supplement, or a title that is there but not as text.
 DOI_WITHOUT_TITLE = "doi-without-title"
@@ -332,6 +378,25 @@ def article_pages(ids) -> str:
     return str((memo.get("crossref") or {}).get("page") or "")
 
 
+def record_facts(message) -> dict:
+    """What a Crossref work says, beyond its title, that can identify a PDF."""
+    message = message or {}
+    journal = message.get("container-title") or []
+    issued = ((message.get("issued") or {}).get("date-parts") or [[None]])[0]
+    return {
+        "authors": [str(a["family"]) for a in message.get("author") or [] if a.get("family")],
+        "journal": str(journal[0]) if journal else "",
+        "volume": str(message.get("volume") or ""),
+        "page": str(message.get("page") or message.get("article-number") or ""),
+        "year": str(issued[0] or "") if issued else "",
+    }
+
+
+def article_record(ids) -> dict:
+    """`record_facts` of the memoised Crossref payload."""
+    return record_facts((getattr(ids, "memo", None) or {}).get("crossref"))
+
+
 def article_arxiv_id(ids) -> str:
     """The record's arXiv id, which resolution derives from the DOI for free."""
     from .resolve import arxiv_id_from_doi
@@ -363,6 +428,9 @@ def verify_pdf_identity(source, doi: Optional[str] = None,
         )
 
     title = strip_title_markup(title)
+    placeholder = title if _is_placeholder_title(title) else ""
+    if placeholder:
+        title = ""
     reader = _Reader(source)
     truncated = _truncation_reason(reader, pages, reference_chars)
 
@@ -583,6 +651,13 @@ def verify_pdf_identity(source, doi: Optional[str] = None,
             "PDF prints {} {}, and no title is known to check it against".format(
                 doi or "the requested DOI", doi_discounted),
         )
+    if placeholder:
+        return IdentityVerdict(
+            NO_REFERENCE,
+            'the record\'s title is only "{}" and its DOI is not printed in the PDF, '
+            "so there is nothing to check the file against".format(_clip(placeholder)),
+            [PLACEHOLDER_TITLE],
+        )
     return IdentityVerdict(
         NO_REFERENCE,
         "no title known for {} and its DOI is not printed in the PDF, so there "
@@ -613,7 +688,8 @@ def stamped_arxiv_id(source) -> str:
 
 def recheck_by_arxiv_stamp(verdict: IdentityVerdict, source, doi: Optional[str],
                            title: Optional[str] = None, pages: Optional[str] = None,
-                           reference_chars: Optional[int] = None) -> IdentityVerdict:
+                           reference_chars: Optional[int] = None,
+                           record: Optional[dict] = None) -> IdentityVerdict:
     """Give a PDF refused as WRONG a second look when arXiv served it.
 
     A paper retitled between preprint and publication prints neither the DOI nor
@@ -622,14 +698,15 @@ def recheck_by_arxiv_stamp(verdict: IdentityVerdict, source, doi: Optional[str],
     threshold..." in Nature and "Logic gates at the surface code threshold..."
     (1402.4848) on arXiv. arXiv's record for the stamped id names the published
     DOI, which settles it whatever the titles say. One request, and only for a
-    stamped PDF about to be refused.
+    stamped PDF about to be refused. Some records name no DOI but do cite the
+    journal ("Nature 422, 289 - 292 (2003)"); that is compared with `record`.
 
     When arXiv cannot be asked the answer is NO_REFERENCE, not WRONG: the title
     alone cannot convict a preprint. Any other verdict is returned untouched.
     """
     if verdict.state != WRONG or not doi:
         return verdict
-    from .resolve import arxiv_declared_dois
+    from .resolve import arxiv_declared_dois, arxiv_journal_ref
 
     arxiv_id = stamped_arxiv_id(source)
     if not arxiv_id:
@@ -641,11 +718,81 @@ def recheck_by_arxiv_stamp(verdict: IdentityVerdict, source, doi: Optional[str],
             "PDF is arXiv:{} under another title, and arXiv could not be asked "
             "whether that is {}".format(arxiv_id, doi),
         )
-    if normalise_doi(doi) not in declared:
+    if normalise_doi(doi) not in declared and (
+            declared or not _journal_ref_matches(arxiv_journal_ref(arxiv_id), record)):
         return verdict
     # Through the full check again, so a fragment is still refused as one.
     return verify_pdf_identity(source, doi, title, pages=pages,
                                reference_chars=reference_chars, arxiv_id=arxiv_id)
+
+
+def _journal_ref_matches(journal_ref: str, record: Optional[dict]) -> bool:
+    """Whether arXiv's free-text citation is to this record: its volume, first
+    page and year all in it, after a journal name that starts the same way.
+
+    Abbreviations differ too much to compare further ("Phys.Rev.Lett.").
+    """
+    record = record or {}
+    first_page = re.search(r"\d+", record.get("page") or "")
+    wanted = [record.get("volume") or "", first_page.group() if first_page else "",
+              record.get("year") or ""]
+    if not all(w.isdigit() for w in wanted):
+        return False
+    printed = {int(n) for n in re.findall(r"\d+", journal_ref or "")}
+    if not {int(w) for w in wanted} <= printed:
+        return False
+    cited = re.match(r"\W*(?:the\s+)?([a-z]+)", journal_ref or "", re.IGNORECASE)
+    journal = re.match(r"\W*(?:the\s+)?([a-z]+)", record.get("journal") or "", re.IGNORECASE)
+    return bool(cited and journal
+                and journal.group(1).lower().startswith(cited.group(1).lower()))
+
+
+def _name_words(text: str) -> List[str]:
+    """Lower-case unaccented words. An accent set as its own character, as TeX
+    fonts extract ("Barna\u00b4s"), does not split the word."""
+    text = re.sub("[\u00b4\u02c6\u02dc\u00a8`\u02c7\u02d8\u00b8\u02da]", "", text or "")
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c)).lower()
+    return re.findall(r"[^\W\d_]+", text)
+
+
+def _is_supplement(reader) -> bool:
+    page = _read_text(reader.source, 1, min_chars=1) or ""
+    head = [line for line in page.splitlines() if line.strip()][:SUPPLEMENT_HEAD_LINES]
+    return bool(_SUPPLEMENT_RE.search(" ".join(head)) or _SUPPLEMENT_HEADING_RE.search(page)
+                or _SUPPLEMENT_RE.search(reader.embedded_title()))
+
+
+def recheck_by_authors(verdict: IdentityVerdict, source, record: Optional[dict],
+                       pages: Optional[str] = None) -> IdentityVerdict:
+    """Do not call a PDF another paper when the record's own team wrote it.
+
+    A preprint or accepted manuscript is often retitled for publication:
+    10.1073/pnas.1920039117 was posted as "How neurons move during action
+    potentials". Nothing else in it names the published paper, but all seven
+    authors are on page 1.
+
+    The same team also writes other papers, so this never verifies: the answer
+    is NO_REFERENCE, a file kept for someone to look at. A supplement or a
+    fragment, which carries the authors too, stays refused.
+    """
+    if verdict.state != WRONG or DOI_WITHOUT_TITLE in verdict.signals:
+        return verdict
+    authors = [words for words in map(_name_words, (record or {}).get("authors") or []) if words]
+    if not AUTHORS_MIN <= len(authors) <= AUTHORS_MAX:
+        return verdict
+    reader = _Reader(source)
+    printed = set(_name_words(reader.text(DOI_TITLE_PAGES) or ""))
+    found = sum(printed.issuperset(words) for words in authors)
+    if (found < AUTHORS_MATCH_MIN * len(authors) or _is_supplement(reader)
+            or _truncation_reason(reader, pages)):
+        return verdict
+    return IdentityVerdict(
+        NO_REFERENCE,
+        "PDF has another title but {} of this record's {} authors, so it is probably "
+        "an earlier version of the paper".format(found, len(authors)),
+        [AUTHORS_ONLY],
+    )
 
 
 def _title_in_one_place(wanted: str, page: str) -> float:
@@ -672,25 +819,34 @@ def recheck_by_ocr(verdict: IdentityVerdict, source, doi: Optional[str],
                    reference_chars: Optional[int] = None) -> IdentityVerdict:
     """Read the title off the page image when the text layer could not show it.
 
-    For a PDF with no usable text, and for one that prints the DOI but no title
-    in its text (10.1126/science.adg7492 sets its title so that it does not
-    extract). OCR can only verify. A title it does not find is reported and
-    leaves the state alone, because a bad scan reads badly.
+    For a PDF with no usable text, and for one about to be refused, whose text
+    can be long, clean and still not what the page shows: 10.1101/gad.1.7.672
+    extracts as "E1ectr0ph0ret1c 5eparat10n", 10.2307/1593723 with every letter
+    shifted by three, and 10.1063/1.4923401 as three download stamps. A plain
+    refusal needs a full match (TITLE_BLOCK_MIN), since the text did disagree.
+
+    OCR can only verify. A title it does not find is reported and leaves the
+    state alone, because a bad scan reads badly.
     """
     title = strip_title_markup(title)
-    if not title or not (verdict.state == UNREADABLE or DOI_WITHOUT_TITLE in verdict.signals):
+    if (not title or _is_placeholder_title(title)
+            or verdict.state not in (UNREADABLE, WRONG)):
         return verdict
+    unreadable = verdict.state == UNREADABLE
+    needed = (DOI_TITLE_MIN if unreadable or DOI_WITHOUT_TITLE in verdict.signals
+              else TITLE_BLOCK_MIN)
     reader = _Reader(source)
     first = 1 if reader.cover_text() else 0
     wanted = squash(title)
     read_any = False
-    for text in ocr_pages(source, range(first, first + TITLE_PAGES)):
+    for text in ocr_pages(source, range(
+            first, first + (OCR_SCAN_PAGES if unreadable else TITLE_PAGES))):
         flat = " ".join(text.lower().split())
         if any(phrase in flat for phrase in PDF_WALL_SIGNATURES):
             return verdict
         read_any = read_any or bool(squash(text))
         fraction = _title_in_one_place(wanted, squash(text))
-        if fraction >= DOI_TITLE_MIN:
+        if fraction >= needed:
             return _truncation_reason(reader, pages, reference_chars) or IdentityVerdict(
                 VERIFIED,
                 "article title read from the page image ({:.0%} of it)".format(fraction),
@@ -790,11 +946,38 @@ def _truncation_reason(reader, page_range: Optional[str],
         return None
     if actual >= expected * TRUNCATION_RATIO:
         return None
+    if _prints_first_and_last_folio(reader, page_range, actual):
+        return None
+    if actual >= expected * ARXIV_TRUNCATION_RATIO and stamped_arxiv_id(reader.source):
+        return None
     return IdentityVerdict(
         TRUNCATED,
         "PDF is only {} of the {} pages this record spans ({}) -- a preview or "
         "a supplement, not the article".format(actual, expected, page_range),
     )
+
+
+def _prints_first_and_last_folio(reader, page_range: Optional[str], actual: int) -> bool:
+    """Whether page 1 carries the record's first page number and the last page
+    its last one, as a running head or foot does.
+
+    Then the file is the whole article however few pages it has:
+    10.2144/01303st06 is five pages numbered 544 to 554, because the magazine
+    ran advertisements between them.
+    """
+    matched = _PAGE_RANGE_RE.match(str(page_range or ""))
+    if not matched or matched.group(2) is None or actual < FOLIO_MIN_PAGES:
+        return False
+    first, last = matched.groups()
+    if len(last) < len(first):
+        last = first[:-len(last)] + last
+
+    def folio(number, text):
+        return re.search(r"^[ \t]*{0}(?![\d.,\-\u2013])|(?<![\d.,\-\u2013]){0}[ \t]*$".format(number),
+                         text or "", re.MULTILINE)
+
+    return bool(folio(first, _read_text(reader.source, 1, min_chars=1))
+                and folio(last, reader.tail_text(1)))
 
 
 def _garbled_fraction(text: Optional[str]) -> Optional[float]:
@@ -1023,6 +1206,10 @@ def _read_text(source, pages: Optional[int], from_end: bool = False,
         return pdf_text_from_bytes(bytes(source), max_pages=pages, min_chars=min_chars,
                                    from_end=from_end)
     return pdf_text(source, max_pages=pages, min_chars=min_chars, from_end=from_end)
+
+
+def _is_placeholder_title(title: str) -> bool:
+    return bool(title and _PLACEHOLDER_TITLE_RE.match(title))
 
 
 def _is_generic_title(embedded: str) -> bool:

@@ -39,12 +39,23 @@ that legitimately fail one are common:
 | the article title on the front pages | accepted manuscripts (`nihms-*.pdf`), which print the title and not the publisher's DOI |
 | the title as a near match | Greek letters typeset in a Latin face, hyphenated line breaks, entity-mangled metadata |
 | the title embedded in the PDF's own metadata | documents whose text layer is too thin to carry one |
-| the title read off the page image by OCR, when `tesseract` is installed | scans, and fonts whose text does not decode |
-| the stamped arXiv id, when arXiv's record for it names the requested DOI | arXiv copies of papers retitled for publication |
+| the title read off the page image by OCR, when `tesseract` is installed | scans (up to 7 pages in, past a library binding), and PDFs whose text is not what the page shows |
+| the stamped arXiv id, when arXiv's record for it names the requested DOI or cites its volume, page and year | arXiv copies of papers retitled for publication |
 
 The title costs no extra request: resolution has already memoised the Crossref
 payload by the time a PDF is judged. The arXiv signal costs one request to
 arXiv, made only for a stamped PDF that would otherwise be refused.
+
+A preprint retitled for publication may carry none of these. When a PDF bought
+from OpenAlex has another title but at least three quarters of the record's
+authors (for records with 3 to 30), and is not a supplement or a fragment, it is
+kept and reported as unverified, never as verified: the same group writes other
+papers. Free downloads do not get this, because they have other copies to try.
+
+A PDF with under half the pages the record spans is refused as a fragment,
+unless it prints the record's first and last page numbers on its own first and
+last pages, or is an arXiv copy with at least a third of them. A record whose
+title is only a section name ("Review Article") is treated as having no title.
 
 Refusals are kept distinct rather than collapsed into one message, because
 *"this is a different paper"* is a bug signal, *"this document has no text

@@ -480,6 +480,7 @@ def _validate_for_tier(artifact: Artifact, ctx, ids=None) -> ValidationResult:
             NO_REFERENCE,
             article_arxiv_id,
             article_pages,
+            article_record,
             article_title,
             recheck_by_arxiv_stamp,
             recheck_by_ocr,
@@ -516,12 +517,15 @@ def _validate_for_tier(artifact: Artifact, ctx, ids=None) -> ValidationResult:
                     reference_chars=ctx.scratch.get("structured_text_chars"),
                 )
         if ids is not None:
-            for recheck in (recheck_by_arxiv_stamp, recheck_by_ocr):
-                verdict = recheck(
-                    verdict, artifact.content, ids.doi, article_title(ids),
-                    pages=article_pages(ids),
-                    reference_chars=ctx.scratch.get("structured_text_chars"),
-                )
+            # Not recheck_by_authors: it never verifies, and this walk takes
+            # only what is verified.
+            known = dict(pages=article_pages(ids),
+                         reference_chars=ctx.scratch.get("structured_text_chars"))
+            verdict = recheck_by_arxiv_stamp(
+                verdict, artifact.content, ids.doi, article_title(ids),
+                record=article_record(ids), **known)
+            verdict = recheck_by_ocr(
+                verdict, artifact.content, ids.doi, article_title(ids), **known)
         if not verdict.ok:
             return ValidationResult.failure(verdict.reason)
         return ValidationResult(
