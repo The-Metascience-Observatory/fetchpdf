@@ -156,3 +156,14 @@ def test_openalex_prefers_the_published_version():
     assert [u for u, _ in urls] == ["https://x.example/c-published.pdf",
                                     "https://x.example/b-accepted.pdf",
                                     "https://x.example/a-preprint.pdf"]
+
+
+def test_escholarship_waits_until_the_faster_sources_have_failed(net, monkeypatch):
+    """It scrapes the PubMed website for one university system's repository."""
+    calls = []
+    for name in ("try_escholarship_via_pubmed", "_try_institutional", "try_core_fallback",
+                 "try_serpapi_scholar_fallback"):
+        monkeypatch.setattr(fpd, name, lambda *a, _n=name, **kw: calls.append(_n) or False)
+    net.run()
+    assert calls == ["_try_institutional", "try_core_fallback",
+                     "try_escholarship_via_pubmed", "try_serpapi_scholar_fallback"]

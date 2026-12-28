@@ -966,6 +966,9 @@ done
 
 ## Download Sources (in order of priority)
 
+<!-- Absolute URL so it also shows on PyPI. Source: docs/social/fetchpdf-social.html; when the chain order changes, edit it and run docs/social/render.py. -->
+<img src="https://raw.githubusercontent.com/The-Metascience-Observatory/fetchpdf/main/docs/social/fetchpdf-chain.png" alt="The fetchpdf fallback chain: 20 sources tried in order, from PubMed Central to the Elsevier full-text API. The same steps are listed in text below." width="640">
+
 On the default path the tool walks the chain below (`_fetch_pdf_chain` in
 `fetchpdf/fetchpdf.py`) until a file is accepted. Every PDF is checked against the
 record before it is accepted ([details](docs/retrieval.md)). The order puts faster,
@@ -994,34 +997,34 @@ These run first when the DOI matches (by prefix, or by the name appearing anywhe
    - NCBI ID converter → PMC's AWS Open Data bucket (`pmc-oa-opendata`, open-access subset; reported as `pmc_s3`) → Europe PMC `?pdf=render`
    - If there is no PDF: Europe PMC JATS, then NCBI efetch JATS (skipped with `--no-xml-fallback`)
 2. **eLife XML** — eLife DOIs only; skipped with `--no-xml-fallback`
-3. **eScholarship** — via PubMed LinkOut
-4. **OpenAlex** — open-access locations; looking up a paper uses no OpenAlex credit
-5. **Unpaywall** — legal open-access aggregator; requires `EMAIL`. Copies OpenAlex already listed and failed are not tried again
+3. **OpenAlex** — open-access locations; looking up a paper uses no OpenAlex credit
+4. **Unpaywall** — legal open-access aggregator; requires `EMAIL`. Copies OpenAlex already listed and failed are not tried again
    - → **[Institutional access](#institutional-access-via-cookies-ie-using-your-librarys-subscriptions)** runs here, if set up, for the publishers it covers
-6. **Crossref**
+5. **Crossref**
    - Direct PDF links in Crossref metadata, and text-mining XML links
    - Landing page scraping (`citation_pdf_url` and similar), plus a direct `/doi/pdf/` try for Taylor & Francis
    - Re-enters the chain on a related preprint DOI (PsyArXiv, bioRxiv, …), reported as `crossref_preprint`
-7. **Europe PMC** — search API
-8. **Semantic Scholar**
+6. **Europe PMC** — search API
+7. **Semantic Scholar**
    - `openAccessPdf` field, with a landing page fallback for OJS sites
    - PsyArXiv → OSF URL conversion
-9. **Internet Archive Scholar** — the Archive's own capture of the PDF, served from the Wayback Machine
+8. **Internet Archive Scholar** — the Archive's own capture of the PDF, served from the Wayback Machine
    - One keyless lookup by DOI ([scholar.archive.org](https://scholar.archive.org)); retried by PMID when the Archive does not know the DOI, and used for a PMID that has no DOI at all
    - Ahead of CORE because it has no daily quota; reported as `ia_scholar` in source tracking
-10. **CORE** (core.ac.uk) — 40M+ repository papers; needs `COREAPIKEY`
-11. **DOAJ** — open-access full-text links
-12. **DataCite content URLs** — direct content and related resource links
-13. **Wiley rendered PDF** — only when Playwright is installed
-14. **APA supplemental** — APA supplemental files, converting `.doc`/`.docx` to PDF when available
-15. **Direct DOI resolver**
+9. **CORE** (core.ac.uk) — 40M+ repository papers; needs `COREAPIKEY`
+10. **DOAJ** — open-access full-text links
+11. **DataCite content URLs** — direct content and related resource links
+12. **Wiley rendered PDF** — only when Playwright is installed
+13. **APA supplemental** — APA supplemental files, converting `.doc`/`.docx` to PDF when available
+14. **Direct DOI resolver**
     - Follows `https://doi.org/{doi}` to the landing page
     - Handles Crossref chooser pages (multiple resolution)
     - Scrapes PDF links from HTML (`citation_pdf_url`, href patterns)
     - Publisher-specific deterministic URL patterns (Wiley, T&F, SAGE, MIT Press, …)
-16. **DataCite related identifiers**
+15. **DataCite related identifiers**
     - Supplementary material → main paper
     - Versioned DOI resolution (`IsIdenticalTo`, `IsVersionOf`)
+16. **eScholarship** — via PubMed LinkOut; late because it scrapes the PubMed website, which is slow
 17. **DOI → PMID fallback**
     - Converts the DOI to a PMID and tries PMID-native sources (the PubMed page's `citation_pdf_url`)
 18. **Google Scholar via SerpApi** (optional)

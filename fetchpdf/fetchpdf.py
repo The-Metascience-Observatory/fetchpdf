@@ -4863,21 +4863,21 @@ def _fetch_pdf_chain(doi,
     Try to download a PDF for a DOI (or PMID resolved to DOI) using multiple fallbacks:
       0. OSF, SSRN, Figshare, PsychArchives, Zenodo (if DOI matches pattern)
       1. PubMed Central (PMC): its AWS bucket, then Europe PMC
-      2. eScholarship
-      3. OpenAlex
-      4. Unpaywall
-      5. Institutional access (if cookies are set up)
-      6. Crossref (direct PDF links, landing page, related preprints)
-      7. Europe PMC search
-      8. Semantic Scholar
-      9. Internet Archive Scholar
-     10. CORE (core.ac.uk)
-     11. DOAJ
-     12. DataCite content URLs
-     13. Wiley rendered PDF (Playwright only)
-     14. APA supplemental
-     15. Direct DOI resolver (html scraping, Crossref chooser)
-     16. DataCite related identifiers
+      2. OpenAlex
+      3. Unpaywall
+      4. Institutional access (if cookies are set up)
+      5. Crossref (direct PDF links, landing page, related preprints)
+      6. Europe PMC search
+      7. Semantic Scholar
+      8. Internet Archive Scholar
+      9. CORE (core.ac.uk)
+     10. DOAJ
+     11. DataCite content URLs
+     12. Wiley rendered PDF (Playwright only)
+     13. APA supplemental
+     14. Direct DOI resolver (html scraping, Crossref chooser)
+     15. DataCite related identifiers
+     16. eScholarship
      17. DOI→PMID fallback
      18. Google Scholar via SerpApi (optional API key)
      19. Elsevier full-text API
@@ -5757,16 +5757,6 @@ def _fetch_pdf_chain(doi,
         deferred_xml.append(("elife", lambda: try_elife_xml_fallback(
             doi, save_path, verbose=verbose)))
 
-    # ---------------- eScholarship via PubMed LinkOut ----------------
-    # UC and other universities deposit in eScholarship; PubMed abstract lists these
-    try:
-        if try_escholarship_via_pubmed(doi, save_path, verbose):
-            _record_source(_source_out, "escholarship")
-            return save_path
-    except Exception as e:
-        if verbose:
-            print(f"Error with eScholarship: {e}")
-
     # ---------------- OpenAlex ----------------
     # Directly ahead of Unpaywall, which lists mostly the same copies; each
     # finds a few the other lacks, so both run. Looking up one work by DOI uses
@@ -6173,6 +6163,19 @@ def _fetch_pdf_chain(doi,
         if verbose:
             print(f"Error with DataCite related identifiers fallback: {e}")
 
+
+    # ---------------- eScholarship via PubMed LinkOut ----------------
+    # UC and other universities deposit in eScholarship; PubMed abstract lists these.
+    # Down here because it scrapes the PubMed website, which is slow, for one
+    # university system's repository: 0 of 15 open-access papers and ~4s each on
+    # 2026-12-28.
+    try:
+        if try_escholarship_via_pubmed(doi, save_path, verbose):
+            _record_source(_source_out, "escholarship")
+            return save_path
+    except Exception as e:
+        if verbose:
+            print(f"Error with eScholarship: {e}")
 
     # ---------------- DOI→PMID fallback (before last resorts) ----------------
     # When DOI flow fails, try PMID-native sources (PubMed page citation_pdf_url, etc.)
