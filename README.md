@@ -991,21 +991,21 @@ These run first when the DOI matches (by prefix, or by the name appearing anywhe
 ### Standard Fallback Chain (All DOIs)
 
 1. **PubMed Central (PMC)**
-   - NCBI ID converter → Europe PMC `?pdf=render`
+   - NCBI ID converter → PMC's AWS Open Data bucket (`pmc-oa-opendata`, open-access subset; reported as `pmc_s3`) → Europe PMC `?pdf=render`
    - If there is no PDF: Europe PMC JATS, then NCBI efetch JATS (skipped with `--no-xml-fallback`)
 2. **eLife XML** — eLife DOIs only; skipped with `--no-xml-fallback`
 3. **eScholarship** — via PubMed LinkOut
-4. **Unpaywall** — legal open-access aggregator; requires `EMAIL`
+4. **OpenAlex** — open-access locations; looking up a paper uses no OpenAlex credit
+5. **Unpaywall** — legal open-access aggregator; requires `EMAIL`. Copies OpenAlex already listed and failed are not tried again
    - → **[Institutional access](#institutional-access-via-cookies-ie-using-your-librarys-subscriptions)** runs here, if set up, for the publishers it covers
-5. **Crossref**
+6. **Crossref**
    - Direct PDF links in Crossref metadata, and text-mining XML links
    - Landing page scraping (`citation_pdf_url` and similar), plus a direct `/doi/pdf/` try for Taylor & Francis
    - Re-enters the chain on a related preprint DOI (PsyArXiv, bioRxiv, …), reported as `crossref_preprint`
-6. **Europe PMC** — search API
-7. **Semantic Scholar**
+7. **Europe PMC** — search API
+8. **Semantic Scholar**
    - `openAccessPdf` field, with a landing page fallback for OJS sites
    - PsyArXiv → OSF URL conversion
-8. **OpenAlex** — open-access locations; placed after Semantic Scholar to conserve OpenAlex's download quota
 9. **Internet Archive Scholar** — the Archive's own capture of the PDF, served from the Wayback Machine
    - One keyless lookup by DOI ([scholar.archive.org](https://scholar.archive.org)); retried by PMID when the Archive does not know the DOI, and used for a PMID that has no DOI at all
    - Ahead of CORE because it has no daily quota; reported as `ia_scholar` in source tracking

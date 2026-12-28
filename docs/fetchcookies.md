@@ -71,7 +71,7 @@ plain download cannot pass. Opening any article on the site once in your
 everyday browser earns the clearance cookie, and the next run reuses it.
 Other DOIs are untouched and produce no extra output.
 
-It runs right after the fast open-access lookups (repositories, PMC,
+It runs right after the fast open-access lookups (PMC, OpenAlex,
 Unpaywall), so a paper that is free anywhere is fetched from there and never
 spends a subscription download. It runs before the slow long tail (Crossref
 landing pages, CORE, DOAJ, DataCite, ...), where a subscription answers in a

@@ -155,6 +155,7 @@ SOURCE_DISPLAY_NAMES = {
     "openalex_content": "OpenAlex (full-text API)",
     "osf": "OSF",
     "pmc": "PMC",
+    "pmc_s3": "PMC (AWS)",
     "pmid_direct": "PubMed",
     "psycharchives": "PsychArchives",
     "institutional_cookies": "Institutional (cookies)",
@@ -2867,6 +2868,43 @@ def try_escholarship_via_pubmed(doi: str, save_path: str, verbose=False) -> bool
     return False
 
 
+@_timed("pmc_s3")
+def try_pmc_s3_pdf(pmcid, save_path: str, doi: str, verbose=False) -> bool:
+    """The article PDF from PMC's AWS Open Data bucket (pmc-oa-opendata).
+
+    Anonymous, and with no bot check: on 2026-12-28 it served 15 of 15
+    open-access records whose Europe PMC ?pdf=render link answered with a
+    Cloudflare challenge. It holds PDFs for PMC's open-access subset only, so a
+    miss is normal and the caller goes on to Europe PMC.
+
+    Objects are PMC{n}.{version}/PMC{n}.{version}.pdf. Newest version first: .1
+    is sometimes the author manuscript and .2 the published paper.
+    """
+    from .retrieval.supplement_pmc import S3_BUCKET, S3_VERSIONS
+
+    m = re.fullmatch(r"(?:PMC)?(\d+)", str(pmcid or "").strip(), re.IGNORECASE)
+    if not m:
+        return False
+    number = m.group(1)
+    try:
+        r = _get_with_retries(S3_VERSIONS.format(number=number), timeout=15, retries=2)
+    except Exception as e:
+        if verbose:
+            print(f"  PMC S3 listing failed for PMC{number}: {str(e)[:100]}")
+        return False
+    if r.status_code != 200:
+        return False
+    versions = sorted(
+        {int(v) for v in re.findall(rf"<Prefix>PMC{number}\.(\d+)/</Prefix>", r.text)},
+        reverse=True,
+    )
+    for version in versions:
+        name = f"PMC{number}.{version}"
+        if _download_and_accept(f"{S3_BUCKET}/{name}/{name}.pdf", save_path, doi, verbose):
+            return True
+    return False
+
+
 @_timed("pmid_direct")
 def try_pmid_direct_pdf_fallback(pmid: str, save_path: str, verbose=False, allow_xml=True,
                                  try_pdf=True) -> bool:
@@ -2905,6 +2943,10 @@ def try_pmid_direct_pdf_fallback(pmid: str, save_path: str, verbose=False, allow
 
     # PMCID-derived direct PDF endpoints.
     if pmcid:
+        if try_pmc_s3_pdf(pmcid, save_path, f"pmid:{pmid}", verbose):
+            if verbose:
+                print(f"✅ PMC S3 success for PMID {pmid} ({pmcid})")
+            return True
         pmc_candidates = [
             f"https://europepmc.org/articles/{pmcid}?pdf=render",
             f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/pdf/",
@@ -3171,7 +3213,7 @@ def _crossref_tdm_xml_urls(message):
 _OA_DIRECT_MAX = 5
 _OA_LANDING_MAX = 2
 
-_UNPAYWALL_VERSION_RANK = {
+_OA_VERSION_RANK = {
     "publishedversion": 0, "acceptedversion": 1, "submittedversion": 2,
 }
 
@@ -3218,7 +3260,7 @@ def _collect_unpaywall_pdf_urls(data):
         pdf = loc.get("url_for_pdf")
         url = loc.get("url")
         host_rank = 0 if (loc.get("host_type") or "").lower() == "repository" else 1
-        ver_rank = _UNPAYWALL_VERSION_RANK.get((loc.get("version") or "").lower(), 3)
+        ver_rank = _OA_VERSION_RANK.get((loc.get("version") or "").lower(), 3)
         if pdf:
             scored.append((0, host_rank, ver_rank, pdf, True))
         if url and url != pdf:
@@ -3244,11 +3286,12 @@ def _collect_openalex_pdf_urls(data):
         landing = loc.get("landing_page_url")
         src = loc.get("source") or {}
         host_rank = 0 if (src.get("type") or "").lower() == "repository" else 1
+        ver_rank = _OA_VERSION_RANK.get((loc.get("version") or "").lower(), 3)
         if pdf:
-            scored.append((0, host_rank, pdf, True))
+            scored.append((0, host_rank, ver_rank, pdf, True))
         if landing and landing != pdf:
             looks_file = ".pdf" in landing.lower() or "/pdf" in landing.lower()
-            scored.append((0 if looks_file else 2, host_rank, landing, looks_file))
+            scored.append((0 if looks_file else 2, host_rank, ver_rank, landing, looks_file))
     scored.sort()
     return _dedupe_url_pairs([(url, is_direct) for *_, url, is_direct in scored])
 
@@ -3256,8 +3299,16 @@ def _collect_openalex_pdf_urls(data):
 _OSF_ITEM_RE = re.compile(r"osf\.io/([a-z0-9]{5})(?:[/?#]|$)", re.IGNORECASE)
 
 
-def _try_oa_location_urls(doi, candidates, save_path, verbose=False) -> bool:
-    """Download from ranked OA copies. Direct PDFs first; a few landings after."""
+def _try_oa_location_urls(doi, candidates, save_path, verbose=False, tried=None) -> bool:
+    """Download from ranked OA copies. Direct PDFs first; a few landings after.
+
+    tried is a set shared between callers for one record: OpenAlex and Unpaywall
+    list mostly the same copies, and an attempt that failed for the first is
+    neither repeated nor counted against the caps for the second. Entries are
+    (how, url), so a link only downloaded so far can still be scraped.
+    """
+    if tried is None:
+        tried = set()
     direct_left = _OA_DIRECT_MAX
     landing_left = _OA_LANDING_MAX
     for url, is_direct in candidates:
@@ -3268,16 +3319,21 @@ def _try_oa_location_urls(doi, candidates, save_path, verbose=False) -> bool:
         # as the only OA copy for green-OA psychology records, so without this
         # the whole location is wasted.
         osf_match = _OSF_ITEM_RE.search(url)
-        if osf_match and _download_pdf_from_osf_api(
-            osf_match.group(1), save_path, verbose, doi=doi
-        ):
-            return True
-        if is_direct and direct_left > 0 and not _already_rejected(doi, url):
+        if osf_match and ("osf", osf_match.group(1).lower()) not in tried:
+            tried.add(("osf", osf_match.group(1).lower()))
+            if _download_pdf_from_osf_api(
+                osf_match.group(1), save_path, verbose, doi=doi
+            ):
+                return True
+        if (is_direct and direct_left > 0 and ("direct", url) not in tried
+                and not _already_rejected(doi, url)):
             direct_left -= 1
+            tried.add(("direct", url))
             if _download_and_accept(url, save_path, doi, verbose):
                 return True
-        if landing_left > 0:
+        if landing_left > 0 and ("landing", url) not in tried:
             landing_left -= 1
+            tried.add(("landing", url))
             if try_landing_page_pdf_fallback(doi, url, save_path, verbose):
                 return True
     return False
@@ -4806,19 +4862,26 @@ def _fetch_pdf_chain(doi,
     """
     Try to download a PDF for a DOI (or PMID resolved to DOI) using multiple fallbacks:
       0. OSF, SSRN, Figshare, PsychArchives, Zenodo (if DOI matches pattern)
-      1. PubMed Central (PMC)
-      2. Unpaywall
-      3. Crossref (direct PDF links or landing page)
-      4. Europe PMC
-      5. Semantic Scholar
-      6. OpenAlex (strict rate limits: 1,000/day)
-      7. CORE (core.ac.uk)
-      8. Direct DOI resolver (html scraping, Crossref chooser)
-      9. DataCite related identifiers
-     10. ResearchGate
-     11. DOI→PMID fallback
-     12. Google Scholar via SerpApi (optional API key)
-     13. Elsevier XML API (last resort)
+      1. PubMed Central (PMC): its AWS bucket, then Europe PMC
+      2. eScholarship
+      3. OpenAlex
+      4. Unpaywall
+      5. Institutional access (if cookies are set up)
+      6. Crossref (direct PDF links, landing page, related preprints)
+      7. Europe PMC search
+      8. Semantic Scholar
+      9. Internet Archive Scholar
+     10. CORE (core.ac.uk)
+     11. DOAJ
+     12. DataCite content URLs
+     13. Wiley rendered PDF (Playwright only)
+     14. APA supplemental
+     15. Direct DOI resolver (html scraping, Crossref chooser)
+     16. DataCite related identifiers
+     17. DOI→PMID fallback
+     18. Google Scholar via SerpApi (optional API key)
+     19. Elsevier full-text API
+     20. XML found along the way (PMC, eLife, Crossref)
      (Elsevier 10.1016 DOIs with a key also try the Elsevier PDF API FIRST,
      ahead of PMC and Unpaywall -- see "Elsevier PDF first" below; `_elsevier_first=False` turns that
      off for the tiered engine's T5 rung, which asks Elsevier itself.)
@@ -5637,8 +5700,9 @@ def _fetch_pdf_chain(doi,
                 print(f"Error with Elsevier PDF-first: {e}")
 
     # ---------------- PubMed Central (PMC) via Europe PMC ----------------
-    # Many OA papers are freely available via PMC. Europe PMC's pdf=render
-    # endpoint reliably serves PDFs (NCBI PMC uses JS redirects).
+    # Many OA papers are freely available via PMC. Its AWS bucket comes first:
+    # no bot check, but the open-access subset only. Europe PMC's pdf=render
+    # holds more, and answers with a Cloudflare challenge at times.
     try:
         r = _get_with_retries(
             _ncbi_url(f"{IDCONV_URL}?ids={doi}&format=json&tool=replication_search&email={quote_plus(email or '')}"),
@@ -5652,6 +5716,10 @@ def _fetch_pdf_chain(doi,
                 if rec0.get("pmid") is not None:
                     _pmid_cache[0] = str(rec0["pmid"]).strip()
                 if pmcid:
+                    if try_pmc_s3_pdf(pmcid, save_path, doi, verbose):
+                        if verbose: print(f"✅ PMC S3 success for {doi} ({pmcid})")
+                        _record_source(_source_out, "pmc_s3")
+                        return save_path
                     epmc_pdf_url = f"https://europepmc.org/articles/{pmcid}?pdf=render"
                     if _download_and_accept(epmc_pdf_url, save_path, doi, verbose):
                         if verbose: print(f"✅ PMC/EuropePMC success for {doi} ({pmcid})")
@@ -5699,6 +5767,35 @@ def _fetch_pdf_chain(doi,
         if verbose:
             print(f"Error with eScholarship: {e}")
 
+    # ---------------- OpenAlex ----------------
+    # Directly ahead of Unpaywall, which lists mostly the same copies; each
+    # finds a few the other lacks, so both run. Looking up one work by DOI uses
+    # no OpenAlex credit. A copy that fails here is not tried again below.
+    oa_tried = set()
+    try:
+        openalex_headers = {}
+        openalex_api_key = os.getenv("OPENALEXAPIKEY")
+        if openalex_api_key:
+            openalex_headers["Authorization"] = f"Bearer {openalex_api_key}"
+        r = requests.get(
+            f"https://api.openalex.org/works/https://doi.org/{doi}",
+            headers=openalex_headers,
+            timeout=10
+        )
+        if r.status_code == 200:
+            data = r.json()
+            if _try_oa_location_urls(
+                doi, _collect_openalex_pdf_urls(data), save_path, verbose,
+                tried=oa_tried,
+            ):
+                if (verbose): print(f"✅ OpenAlex success for {doi}")
+                _record_source(_source_out, "openalex")
+                return save_path
+        # 404 and other non-200 are normal (work not in OpenAlex); no need to print
+    except Exception as e:
+        if (verbose): print(f"Error with OpenAlex: {e}")
+        pass
+
     # ---------------- Unpaywall ----------------
     try:
         r = requests.get(f"https://api.unpaywall.org/v2/{doi}?email={quote_plus(email or '')}", timeout=10)
@@ -5709,7 +5806,8 @@ def _fetch_pdf_chain(doi,
             # oa_locations[] still has a repository or preprint file. Walk them
             # all (capped); the ranked helper puts url_for_pdf first.
             if _try_oa_location_urls(
-                doi, _collect_unpaywall_pdf_urls(data), save_path, verbose
+                doi, _collect_unpaywall_pdf_urls(data), save_path, verbose,
+                tried=oa_tried,
             ):
                 if (verbose): print(f"✅ Unpaywall success for {doi}")
                 _record_source(_source_out, "unpaywall")
@@ -5719,7 +5817,7 @@ def _fetch_pdf_chain(doi,
         pass
 
     # ---------------- Institutional access (opt-in) ----------------
-    # After the fast open-access lookups (repositories, PMC, Unpaywall), so an
+    # After the fast open-access lookups (PMC, OpenAlex, Unpaywall), so an
     # open copy never spends a subscription download, and before the slow long
     # tail (Crossref landing pages, CORE, DOAJ, DataCite, PMID, Elsevier) that
     # rarely finds what a subscription serves in a second or two. Grey sources
@@ -5872,32 +5970,6 @@ def _fetch_pdf_chain(doi,
                             return save_path
     except Exception as e:
         if (verbose): print(f"Error with Semantic Scholar: {e}")
-        pass
-
-    # ----------------OpenAlex ----------------
-    # Note: OpenAlex has strict rate limits (1,000 downloads/day even with API key)
-    # Placed after Semantic Scholar to preserve quota for harder-to-find papers
-    try:
-        openalex_headers = {}
-        openalex_api_key = os.getenv("OPENALEXAPIKEY")
-        if openalex_api_key:
-            openalex_headers["Authorization"] = f"Bearer {openalex_api_key}"
-        r = requests.get(
-            f"https://api.openalex.org/works/https://doi.org/{doi}",
-            headers=openalex_headers,
-            timeout=10
-        )
-        if r.status_code == 200:
-            data = r.json()
-            if _try_oa_location_urls(
-                doi, _collect_openalex_pdf_urls(data), save_path, verbose
-            ):
-                if (verbose): print(f"✅ OpenAlex success for {doi}")
-                _record_source(_source_out, "openalex")
-                return save_path
-        # 404 and other non-200 are normal (work not in OpenAlex); no need to print
-    except Exception as e:
-        if (verbose): print(f"Error with OpenAlex: {e}")
         pass
 
     # ---------------- Internet Archive Scholar ----------------
